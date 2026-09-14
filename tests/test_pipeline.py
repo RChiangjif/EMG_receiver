@@ -9,6 +9,7 @@ from dataset_builder import CameraSample, build_dataset
 from emg_capture import decode_packet, sample_id_step, zero_inactive_emg_inputs
 from emg_waveform_view import EMGWaveformView
 from emg_wave_detector import detect_emg_wave
+from record_dataset import _add_gesture_transition_markers
 
 
 class PipelineTest(unittest.TestCase):
@@ -125,6 +126,54 @@ class PipelineTest(unittest.TestCase):
         frame = view.compose_frame(times, channels, status="TEST")
         self.assertEqual(frame.shape, (360, 640, 3))
         self.assertGreater(np.count_nonzero(frame), 0)
+
+    def test_gesture_markers_start_after_sync_and_only_mark_changes(self):
+        class Observation:
+            def __init__(self, time_s, gesture, score, detected=True):
+                self.time_s = time_s
+                self.gesture = gesture
+                self.gesture_score = score
+                self.hand_detected = detected
+
+        view = EMGWaveformView(
+            ("CH1", "CH2", "CH3", "CH4"),
+            (True, False, False, False),
+        )
+        observations = [
+            Observation(2.0, "OPEN", 0.99),  # Synchronization wave: ignored.
+            Observation(10.1, "OPEN", 0.92),
+            Observation(10.2, "OPEN", 0.95),
+            Observation(10.3, "OTHER", None),
+            Observation(10.4, "FIST", 0.40),  # Below threshold: ignored.
+            Observation(10.5, "FIST", 0.91),
+        ]
+        cursor, last_gesture = _add_gesture_transition_markers(
+            view,
+            observations,
+            start_index=0,
+            last_valid_gesture=None,
+            gesture_start_s=10.0,
+            minimum_confidence=0.60,
+        )
+        self.assertEqual(cursor, len(observations))
+        self.assertEqual(last_gesture, "FIST")
+        self.assertEqual(
+            [(marker.time_s, marker.label) for marker in view.markers],
+            [(10.1, "OPEN"), (10.5, "FIST")],
+        )
+
+        observations.append(Observation(11.0, "OPEN", 0.93))
+        cursor, last_gesture = _add_gesture_transition_markers(
+            view,
+            observations,
+            start_index=cursor,
+            last_valid_gesture=last_gesture,
+            gesture_start_s=10.0,
+            minimum_confidence=0.60,
+        )
+        self.assertEqual(cursor, len(observations))
+        self.assertEqual(last_gesture, "OPEN")
+        self.assertEqual(view.markers[-1].label, "OPEN")
 
     def test_builder_outputs_state_and_intent_windows(self):
         samples = []

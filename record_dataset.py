@@ -43,7 +43,7 @@ DEFAULT_OUTPUT_ROOT = ROOT / "data"
 DEFAULT_DEVICE_NAME = "EXG_34DA4082"
 WINDOW_NAME = "Synchronized EMG + MediaPipe capture (Q/Esc to stop)"
 CHANNEL_NAMES = ("CH1", "CH2", "CH3", "CH4")
-WAVEFORM_WINDOW_SECONDS = 12.0
+WAVEFORM_WINDOW_SECONDS = 15.0
 WAVEFORM_REFRESH_SECONDS = 0.05
 
 
@@ -228,6 +228,35 @@ def _as_camera_samples(observations) -> list[CameraSample]:
     ]
 
 
+def _add_gesture_transition_markers(
+    waveform: EMGWaveformView,
+    observations,
+    *,
+    start_index: int,
+    last_valid_gesture: str | None,
+    gesture_start_s: float,
+    minimum_confidence: float,
+) -> tuple[int, str | None]:
+    """Add OPEN/FIST changes after synchronization and return cursor state."""
+    for observation in observations[start_index:]:
+        if observation.time_s < gesture_start_s:
+            continue
+        valid_gesture = (
+            observation.hand_detected
+            and observation.gesture in {"OPEN", "FIST"}
+            and observation.gesture_score is not None
+            and observation.gesture_score >= minimum_confidence
+        )
+        if valid_gesture and observation.gesture != last_valid_gesture:
+            waveform.add_marker(
+                observation.time_s,
+                observation.gesture,
+                waveform.MARKER_COLORS[observation.gesture.lower()],
+            )
+            last_valid_gesture = observation.gesture
+    return len(observations), last_valid_gesture
+
+
 def _draw_capture_prompt(frame, elapsed_s: float, search_seconds: float, emg_samples: int) -> None:
     if elapsed_s <= search_seconds:
         remaining = max(0, math.ceil(search_seconds - elapsed_s))
@@ -338,21 +367,16 @@ def main() -> int:
 
             observations = recognizer.observations()
             if waveform is not None:
-                for observation in observations[processed_observations:]:
-                    valid_gesture = (
-                        observation.hand_detected
-                        and observation.gesture in {"OPEN", "FIST"}
-                        and observation.gesture_score is not None
-                        and observation.gesture_score >= args.ground_truth_confidence
+                processed_observations, last_valid_gesture = (
+                    _add_gesture_transition_markers(
+                        waveform,
+                        observations,
+                        start_index=processed_observations,
+                        last_valid_gesture=last_valid_gesture,
+                        gesture_start_s=args.search_seconds,
+                        minimum_confidence=args.ground_truth_confidence,
                     )
-                    if valid_gesture and observation.gesture != last_valid_gesture:
-                        waveform.add_marker(
-                            observation.time_s,
-                            observation.gesture,
-                            waveform.MARKER_COLORS[observation.gesture.lower()],
-                        )
-                        last_valid_gesture = observation.gesture
-                processed_observations = len(observations)
+                )
 
                 if not sync_window_marked and frame_time_s >= args.search_seconds:
                     waveform.add_marker(
