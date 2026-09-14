@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local agent/editor metadata
+.agents/
+.codex/
+
+# Recorded EMG and camera data must stay local
+data/
+exg_program/data/
+mediapipe/data/
