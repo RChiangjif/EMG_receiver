@@ -1,0 +1,86 @@
+{
+  "date": "2026-09-30",
+  "device": {
+    "name": "EXG_34DA4082",
+    "address": "ED:19:34:DA:40:82"
+  },
+  "raw_log": "/tmp/exg-time-sync-recheck-20260930-90s.jsonl",
+  "summary": {
+    "kind": "summary",
+    "notifications": 1621,
+    "frames": {
+      "TS01": 1580
+    },
+    "sync_replies": 41,
+    "valid_sync_replies": 41,
+    "tick_clock_resets": 0,
+    "median_packet_span_ticks": 1570.0,
+    "observed_tick_hz_vs_pc": 30248.350083943133,
+    "tick_observation_seconds": 88.808803995,
+    "sync_tick_hz_vs_pc": 30248.091551484213,
+    "sync_observation_seconds": 80.920820511,
+    "counter_discontinuities": 0,
+    "large_packet_tick_gaps": 0,
+    "duplicate_packets": 0,
+    "continuous_sample_packets": 1580,
+    "continuous_sample_intervals": 20527,
+    "sample_rate_hz_vs_pc": 231.19986574318108,
+    "sample_observation_seconds": 88.808803995,
+    "samples_per_sensor_tick": 0.007643387659286195,
+    "sample_rate_hz_using_nominal_32768_tick": 250.45852681949003,
+    "sample_rate_hz_vs_pc_first_half": 231.19999696496848,
+    "sample_rate_hz_vs_pc_second_half": 231.1965476379547,
+    "wsl_perf_vs_windows_qpc_ratio": 1.0833331644419528,
+    "wsl_clock_rate_matches_windows": false,
+    "wsl_clock_rate_error_percent": 8.333316444195283,
+    "wsl_extra_seconds_per_windows_minute": 4.999989866517169,
+    "observed_tick_hz_vs_windows_qpc": 32769.04081558612,
+    "sync_tick_hz_vs_windows_qpc": 32768.76073879929,
+    "sample_rate_hz_vs_windows_qpc": 250.46648217411501,
+    "sample_rate_hz_vs_windows_qpc_first_half": 250.46662433102918,
+    "sample_rate_hz_vs_windows_qpc_second_half": 250.46288756068014,
+    "wsl_epoch_minus_windows_utc_ms": {
+      "first": -3424.897249,
+      "last": -3259.260683,
+      "median": -2692.5085445,
+      "note": "Includes Windows clock sampling and pipe delivery latency; approximate offset only"
+    },
+    "sync_rtt_ms_windows_qpc": {
+      "min": 9.558391028612176,
+      "median": 19.754842464390105,
+      "max": 24.350677950110413
+    },
+    "protocol_compatible": true
+  },
+  "clock_recheck": {
+    "wsl_epoch_minus_windows_utc_ms": {
+      "min": -3888.812388,
+      "median": -2692.5085445,
+      "max": -1412.830302
+    },
+    "wsl_wall_clock_steps_over_100ms": [
+      -2498.515872,
+      -2481.841672,
+      -2484.773125
+    ]
+  },
+  "synchronization_model_validation": {
+    "train_exchanges": 21,
+    "accepted_train_exchanges": 11,
+    "held_out_exchanges": 20,
+    "model_skew_ppm_vs_windows": -58.26697464283992,
+    "held_out_midpoint_residual_ms": {
+      "rms": 1.673156062618084,
+      "median_absolute": 1.203636,
+      "p95_absolute": 3.330231,
+      "max_absolute": 3.5115425
+    },
+    "note": "Residuals compare predicted time to independent SR01 NTP midpoints; they do not establish ADC event accuracy or compensate unknown path asymmetry."
+  },
+  "sampling_method": "Regression of cumulative sample indices from continuous 13-sample packets, converted to Windows QPC time; counter modulus 250 is a protocol field, not an assumed sampling frequency. Cross-check uses sample indices versus actual sensor ticks.",
+  "limitations": [
+    "Windows UTC offsets include process/pipe delivery latency.",
+    "ADC timestamp capture location and absolute event accuracy still require firmware documentation or a shared hardware event.",
+    "The plot/filter rate remains nominal 250 Hz; CSV timestamp interpolation uses packet tick endpoints."
+  ]
+}

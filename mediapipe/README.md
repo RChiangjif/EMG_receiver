@@ -42,7 +42,23 @@ usbipd.exe attach --wsl --busid 'busid'
 python hand_tracking.py --camera /dev/video0
 ```
 
-結束程式時會自動將辨識資料存到 `data/camera_YYYYMMDD_HHMMSS.csv`。資料時間軸固定為 20 FPS，也就是 `time_s` 每列增加 0.05 秒；每個時間點會選擇來源時間最接近的 MediaPipe 辨識畫面。可自行指定輸出路徑：
+由 `make -C exg_program2` 啟動時，相機先維持即時預覽；EXG 視窗的 Start
+按鈕會同步開始錄影，Stop 則同步結束。資料保存在同一個
+`sessions/YYMMDD_N/`：
+
+```text
+camera.mp4
+camera.csv
+camera_frames.csv
+camera_recordingTime.txt
+```
+
+`camera_frames.csv` 將每個 MP4 frame index 對到實際 Unix nanosecond。時間檔
+同時記錄 Start／Stop 按鈕時間以及相機第一個與最後一個實際影格時間。
+相機辨識 CSV 的時間軸固定為 20 FPS，也就是 `time_s` 每列增加 0.05 秒；
+每個時間點會選擇來源時間最接近的 MediaPipe 辨識畫面。
+
+若不使用 EXG Start／Stop，而要單獨將整段相機執行期間輸出為 CSV，仍可自行指定：
 
 ```bash
 python hand_tracking.py --csv-output data/my_camera_session.csv
@@ -51,8 +67,12 @@ python hand_tracking.py --csv-output data/my_camera_session.csv
 CSV 主要欄位如下：
 
 - `frame_index`、`time_s`：20 FPS 的固定索引與相對秒數。
-- `timestamp_iso`：包含時區的主機時間。
-- `source_frame_time_s`：實際被選中的辨識畫面時間，可用來檢查與 20 FPS 時間格的距離。
+- `timestamp_ns`：Unix epoch nanoseconds，與 `exg_program2` 的
+  `sample_timestamp_ns` 使用相同的 PC monotonic-to-epoch 時基，可直接做
+  nearest/interval join。
+- `timestamp_iso`：由同一個 `timestamp_ns` 產生、包含時區的易讀時間。
+- `source_frame_time_s`、`source_frame_timestamp_ns`：實際被選中的辨識畫面
+  相對時間與 Unix ns；要對齊實際影像內容時，優先使用後者。
 - `gesture`：`OPEN`、`FIST` 或 `OTHER`。
 - `hand_detected`：有偵測到手為 `1`，沒有手為 `0`；沒有手也會歸在 `OTHER`，但位置留空。
 - `hand_x`、`hand_y`：手掌中心的正規化座標，左上角為 `(0, 0)`、右下角為 `(1, 1)`。

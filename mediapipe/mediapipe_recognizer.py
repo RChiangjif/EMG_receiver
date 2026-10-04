@@ -129,7 +129,7 @@ class MediaPipeGestureRecognizer:
         gesture_confidence: float,
     ) -> None:
         self._results = _LiveResultStore()
-        self._started_at: float | None = None
+        self._started_at_ns: int | None = None
         self._last_timestamp_ms = -1
 
         options = vision.GestureRecognizerOptions(
@@ -151,12 +151,12 @@ class MediaPipeGestureRecognizer:
         """Send a frame to MediaPipe and return its relative capture time."""
         rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-        now = time.perf_counter()
-        if self._started_at is None:
-            self._started_at = now
+        now_ns = time.perf_counter_ns()
+        if self._started_at_ns is None:
+            self._started_at_ns = now_ns
         timestamp_ms = max(
             self._last_timestamp_ms + 1,
-            int((now - self._started_at) * 1000),
+            (now_ns - self._started_at_ns) // 1_000_000,
         )
         self._last_timestamp_ms = timestamp_ms
 
@@ -164,6 +164,11 @@ class MediaPipeGestureRecognizer:
         # camera/display loop or accumulate an increasingly stale frame queue.
         self._recognizer.recognize_async(image, timestamp_ms)
         return timestamp_ms / 1000.0
+
+    @property
+    def started_perf_ns(self) -> int | None:
+        """Host monotonic timestamp used as MediaPipe time zero."""
+        return self._started_at_ns
 
     def draw_latest(self, frame) -> RecognitionStats:
         """Draw the newest completed result and return its current statistics."""

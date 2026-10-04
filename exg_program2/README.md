@@ -3,24 +3,68 @@
 這個專案是一個 4 通道 EEG／EXG BLE 接收、顯示與錄製程式，主要流程如下：
 
 ```text
-掃描 BLE 裝置
+背景掃描並自動選擇 EXG_34DA4082 BLE 裝置
 → 連線 Nordic UART Service
 → 接收並驗證 TS01 封包
 → 解碼 4 通道訊號
-→ 感測器與電腦校時
 → Tkinter 即時顯示
 → 將未濾波資料與時間戳存成 CSV
 ```
 
-主要程式是 `realtime_exg_custom_sync.py`，同步參數位於 `sync_config.yaml`。
+主要程式是 `realtime_exg_custom_sync.py`，感測器額定 tick 頻率位於
+`sync_config.yaml`。錄製按鈕不執行 `SY01`／`SR01` 時鐘同步。
+實機逆向確認的 byte-level 格式見 [PROTOCOL.md](PROTOCOL.md)。
+
+## 一鍵啟動
+
+在專案根目錄執行：
+
+```bash
+make -C exg_program2
+```
+
+Makefile 會依 VID:PID 動態尋找 Intel 藍牙 `8087:0026` 與 Webcam C170
+`046d:082b`，需要時完成 bind／attach，然後同時啟動：
+
+- `exg_program2/realtime_exg_custom_sync.py`
+- `mediapipe/hand_tracking.py --camera /dev/video0`
+
+相機沿用 `mediapipe/` 的 MJPG、640×480、30 FPS 與雙 buffer 設定。關閉任一
+程式或按 `Ctrl+C` 會一併清理兩個程序。若只需其中一項，可使用
+`make -C exg_program2 run-exg` 或 `make -C exg_program2 run-camera`。
+
+## Session 資料夾與同步錄影
+
+按下 EXG 視窗的 Start 時，程式會在專案根目錄的 `sessions/` 建立新資料夾：
+
+```text
+sessions/YYMMDD_N/
+```
+
+`N` 是當天從 1 開始的流水號。Start 同時開始 EXG 與相機錄影，Stop 同時
+停止兩者。每個資料夾包含：
+
+```text
+exg.csv
+exg_recordingTime.txt
+camera.mp4
+camera.csv
+camera_frames.csv
+camera_recordingTime.txt
+session.json
+```
+
+`session.json` 保存按鈕事件的共同起訖時間；`camera_frames.csv` 將每個影片
+frame index 對到實際 Unix nanosecond。相機時間檔另外保存第一個實際影格與
+影片實際結束的時間，方便檢查啟動延遲及對齊資料。
 
 ## 主要資料規格
 
-- 取樣率：250 Hz
-- 通道數：4
+- 額定取樣率：250 Hz。CSV 第一筆資料以按下 Start 的系統時間為基準，後續時間戳依感測器 tick 與額定 `32768 Hz` 換算。
+- BLE 封包通道數：4；目前接收端只啟用 CH1
 - 每個 BLE 資料封包：232 bytes
 - 每個封包含每通道 13 筆取樣
-- 即時緩衝區：10 秒、2500 點
+- 即時緩衝區：額定 10 秒、2500 點（依實測取樣率約 9.98 秒）
 - 顯示範圍：±450 µV
 - BLE 使用 Nordic UART Service：
   - RX：電腦寫命令給感測器
@@ -30,7 +74,16 @@
 
 ### `build_plot_specs(available_channels)`
 
-驗證通道設定，例如：
+程式開頭有四個接收端開關，目前設定為：
+
+```python
+CH1_ENABLED = True
+CH2_ENABLED = False
+CH3_ENABLED = False
+CH4_ENABLED = False
+```
+
+程式會由這些開關產生通道設定，例如全部開啟時會是：
 
 ```python
 [(0, "CH1"), (1, "CH2"), (2, "CH3"), (3, "CH4")]
@@ -66,9 +119,9 @@
 
 ### `__init__(available_channels)`
 
-建立錄製器、記住所選通道，並初始化 CSV 狀態、取樣數量、感測器 tick 暫存與錄製開始時間。
+建立錄製器、記住所選通道，並初始化 CSV 狀態、取樣數量與錄製開始時間。
 
-### `start(save_directory, csv_filename, start_time=None)`
+### `start(save_directory, csv_filename, start_time=None, start_epoch_ns=None)`
 
 開始錄製：
 
@@ -76,39 +129,37 @@
 2. 自動補上 `.csv`。
 3. 建立輸出資料夾。
 4. 防止覆蓋既有檔案。
-5. 建立 CSV 並寫入通道名稱。
+5. 建立 CSV，寫入 `sample_timestamp_ns` 與通道名稱。
 
-同時準備一個如下名稱的錄製資訊檔：
+由 GUI Start 建立 session 時，固定使用以下錄製資訊檔名：
 
 ```text
-session01_recordingTime.txt
+exg_recordingTime.txt
 ```
 
-### `write_exg_packet(exg, sample_ticks)`
+### `write_exg_packet(exg, sample_ticks, sensor_tick_hz=...)`
 
 把一個封包的 13 筆資料寫入 CSV：
 
 - 只寫設定中選取的通道
 - 每一個 sample 寫一列
-- 同步保存每個 sample 的 sensor tick
+- 以第一筆 tick 對齊 Start 時間，直接寫入每筆 sample 的 nanosecond timestamp
 - 保存的是未濾波資料
 
-### `stop(stop_time, fit, epoch_anchor)`
+### `stop(stop_time, sensor_tick_hz=...)`
 
-完成錄製：
-
-1. 關閉原始 CSV。
-2. 利用時鐘模型把每個 sensor tick 轉成 Unix nanosecond。
-3. 用暫存檔重寫 CSV，在第一欄加入 `sample_timestamp_ns`。
-4. 以 `os.replace()` 原子性替換原 CSV。
-5. 寫入錄製起訖時間與 sample 數量。
+立即 flush 並關閉 CSV，再寫入錄製起訖時間的 sidecar 檔；不執行同步交換，也不重新處理整份 CSV。
 
 最終 CSV 格式大致如下：
 
 ```csv
-sample_timestamp_ns,CH1,CH2,CH3,CH4
-1790690000000000000,...,...,...,...
+sample_timestamp_ns,CH1
+1790690000000000000,...
 ```
+
+關閉的通道仍存在於板子傳來的 BLE 封包，但接收程式不會緩衝、濾波、繪圖
+或寫入 CSV。這些開關不會修改 ADS129x 硬體暫存器；要讓浮接通道不參與
+BIAS/RLD，仍需修改並重新燒錄相符版本的韌體。
 
 ### `abort()`
 
@@ -159,20 +210,22 @@ sample_timestamp_ns,CH1,CH2,CH3,CH4
 
 整個應用程式的初始化中心，負責：
 
-- 載入同步設定
+- 載入感測器 tick 頻率
 - 建立錄製器
 - 建立 thread lock 與 queue
-- 初始化 BLE、tick、同步觀測值等狀態
+- 初始化 BLE 與 tick 狀態
 - 建立 Tkinter 視窗
+- 啟動時先隱藏監看視窗，收到第一個合法 `TS01` 串流後才顯示
 - 建立 Start／Stop 按鈕
 - 建立 Matplotlib 波形圖
+- 建立 Start 紅色實線、Stop 紅色虛線，以及初始 10 秒濾波完成的黑色線
 - 建立每通道 10 秒緩衝區
 - 每 40 ms 排程一次 `update_plot()`
 
 錄製狀態依序是：
 
 ```text
-ready → syncing → recording → stopping → ready
+ready → recording → stopping → ready
 ```
 
 ### `toggle_recording()`
@@ -188,34 +241,15 @@ Start／Stop 按鈕的入口：
 
 - 已收到相容的 `TS01` 串流
 - BLE client 存在
-- BLE event loop 正常
 - 狀態是 `ready`
 
-接著切到 `syncing`，執行初始時鐘同步。此時還沒有正式寫入 EEG／EXG 資料。
-
-### `_activate_recording(...)`
-
-初始同步成功後真正開始錄製：
-
-- 建立 CSV
-- 保存 epoch anchor
-- 清空圖形緩衝區和舊 queue
-- 開啟 `capture_active`
-- 把按鈕改成 Stop
-- 啟動背景時鐘同步
+按下後立即建立 CSV、開啟 `capture_active`、把按鈕改成 Stop，並在圖上
+留下紅色實線。既有圖形緩衝區與濾波資料不會清空或重啟。
 
 ### `stop_recording(stop_time=None)`
 
-停止接收新資料，並把 queue 裡尚未寫入的封包全部寫完，然後執行最後一輪時鐘同步。
-
-### `_finish_stop(stop_time)`
-
-最後同步完成後：
-
-- 用全部同步觀測資料建立 clock fit
-- 把 sensor tick 轉成 Unix timestamp
-- 呼叫 `RecordingSession.stop()`
-- 更新 GUI 顯示儲存位置、接受的同步數量與 clock skew
+停止把新資料標記為錄製資料，把 queue 裡尚未寫入的錄製封包全部寫完，
+立即關閉 CSV，並在圖上留下紅色虛線。即時圖與濾波狀態繼續更新。
 
 ### `_write_raw_exg(exg, sample_ticks)`
 
@@ -226,21 +260,23 @@ Start／Stop 按鈕的入口：
 每 40 ms 執行：
 
 1. 從 thread-safe queue 取出封包。
-2. 先將未濾波資料寫入 CSV。
-3. 將每通道的 13 筆資料放入滾動緩衝區。
+2. 若正在錄製，先將未濾波資料寫入 CSV。
+3. 不論是否錄製，都將每通道的 13 筆資料放入滾動緩衝區，提供即時預覽。
 4. 緩衝區滿 2500 點後做 0.5～40 Hz 濾波。
 5. 扣除平均值，移除 DC offset。
-6. 更新 Matplotlib 波形。
+6. 累積滿 10 秒並開始顯示正常濾波波形時，留下帶白色外框的黑色線。
+7. 更新 Matplotlib 波形與事件線；標線隨 rolling window 左移，離開畫面後隱藏。
 
-雖然保存了 10 秒資料，畫面實際取中間 1250 點，也就是約 5 秒，通常是為了避開 `filtfilt` 兩端的濾波邊界失真。
+雖然保存了 10 秒資料，畫面顯示最新 1250 點，也就是約 5 秒。舊版取
+ring buffer 的中間 1250 點，導致畫面固定落後最新樣本約 2.5 秒；這個
+顯示延遲已移除。
 
 ### `on_close()`
 
 處理視窗關閉：
 
-- 正在錄製：先正常停止、同步、存檔，再關閉
+- 正在錄製：先正常停止、存檔，再關閉
 - 正在停止：等待停止完成
-- 正在初始同步：取消同步
 - 其他狀態：直接關閉
 
 ### `_destroy_window()`
@@ -248,7 +284,7 @@ Start／Stop 按鈕的入口：
 清理 GUI：
 
 - 設定離開旗標
-- 取消背景同步
+- 主動等待 `BleakClient.disconnect()`，避免程序結束後 BlueZ 保留連線
 - 取消 Tkinter timer
 - 銷毀視窗
 
@@ -263,6 +299,9 @@ Start／Stop 按鈕的入口：
 Tkinter 主執行緒 ← Queue → BLE asyncio 執行緒
 ```
 
+終端按一次 `Ctrl+C` 會排程非阻塞清理並關閉 Tk；若底層驅動仍未退出，
+再按一次會強制結束程序。signal handler 不等待 BlueZ disconnect，避免關閉時卡住。
+
 ### `async_main()`
 
 BLE 執行緒入口：
@@ -273,15 +312,11 @@ BLE 執行緒入口：
 
 ### `scan_and_select_device()`
 
-掃描附近 BLE 裝置 8 秒，然後在終端機列出裝置名稱與位址：
+程式每次掃描 8 秒，自動選擇 advertised name 為 `EXG_34DA4082` 的裝置，
+不要求在終端輸入 index。找不到時等待 2 秒並持續重掃；掃描、選擇及連線
+嘗試會立即輸出在終端。尚未收到相容的 `TS01` 前不會顯示監看視窗。
 
-```text
-[0] DeviceName XX:XX:XX:XX
-```
-
-使用者在終端輸入編號選擇裝置，或輸入 `r` 重新掃描。裝置選擇不是在 GUI 裡進行。
-
-## 感測器時間與同步
+## 感測器時間命令
 
 ### `build_datetime_cmd()`
 
@@ -301,73 +336,6 @@ BLE 執行緒入口：
 
 把 BLE 背景執行緒的 GUI 操作轉交回 Tkinter 主執行緒，避免跨執行緒直接操作 GUI。
 
-### `_sync_failed(message)`
-
-處理初始同步失敗：
-
-- 狀態回到 `ready`
-- 重新啟用按鈕
-- 顯示錯誤訊息
-
-### `_one_exchange(burst_id)`
-
-執行一次 NTP 類型的時鐘交換：
-
-```text
-p1：PC 發送時間
-m2：感測器收到命令的 tick
-m3：感測器送出回覆的 tick
-p4：PC 收到回覆時間
-```
-
-它送出：
-
-```text
-SY01 + 2-byte sync_id
-```
-
-接著等待對應的 `SR01` 回覆。24-bit sensor tick 發生 rollover 時會交由 `TickUnwrapper` 展開。
-
-### `run_sync_burst(client, count, burst_id, progress=None)`
-
-連續執行多次 `_one_exchange()`：
-
-- 使用 lock 防止多組同步同時執行
-- 每次交換間隔由 YAML 設定
-- 單次 timeout 不會讓整個 burst 立即失敗
-- 可更新 GUI 同步進度
-
-### `_show_sync_progress(done, total)`
-
-在 GUI 顯示同步進度，例如：
-
-```text
-同步中 (12/24)
-```
-
-### `_initial_sync(...)`
-
-正式錄製前的同步：
-
-- 執行 24 次交換
-- 使用低 RTT 的觀測資料建立 clock fit
-- 至少需要 6 筆合格結果
-- 建立 Unix epoch 與 `perf_counter_ns()` 間的 anchor
-- 成功後呼叫 `_activate_recording()`
-
-### `_background_sync_loop()`
-
-錄製期間每 5 秒執行一次，每次做 3 個同步交換，用來追蹤電腦與感測器的時鐘漂移。
-
-### `_final_sync(stop_time)`
-
-停止錄製時：
-
-- 取消背景同步
-- 再做 10 次交換
-- 將結果加入整體時鐘模型
-- 呼叫 `_finish_stop()`
-
 ## BLE 連線與通知
 
 ### `ble_task()`
@@ -376,11 +344,11 @@ BLE 長時間工作迴圈：
 
 1. 連線選定裝置。
 2. 重設封包和 tick 狀態。
-3. 訂閱 TX notification。
-4. 將目前日期時間傳給感測器。
+3. 將目前日期時間傳給感測器；新版韌體會非同步重設 RTC/counter。
+4. 等待 1 秒讓 RTC reset 完成。
+5. 日期命令完成後才訂閱 TX notification，避免混合重設前後的 tick epoch。
 5. 維持連線。
-6. 斷線後清理 pending sync。
-7. 一秒後自動嘗試重連同一裝置。
+6. 一秒後自動嘗試重連同一裝置。
 
 ### `_connection_lost()`
 
@@ -388,7 +356,6 @@ BLE 長時間工作迴圈：
 
 - 停用 Start 按鈕
 - 正在錄製則啟動停止流程
-- 正在同步則回報失敗
 - 其他狀態顯示 BLE disconnected
 
 ### `_clock_lost()`
@@ -396,30 +363,22 @@ BLE 長時間工作迴圈：
 感測器 tick 出現無法判斷的 rollover／epoch 時：
 
 - 錄製中就停止
-- 同步中就取消同步
 - 等待新的合法串流
 
 ### `notify_handler(sender, data)`
 
-這是最核心的 BLE notification callback，處理兩類資料。
+這是最核心的 BLE notification callback。`NUSStreamParser` 先把
+notification 視為 byte stream，能處理切片、合併與雜訊；錄製程式只處理
+`TS01` 訊號資料，其他訊息會略過：
 
-同步回覆 `SR01`：
-
-- 解出 `sync_id`、`m2`、`m3`
-- 找到對應的 pending future
-- 加入 PC 接收時間 `p4`
-- 完成該次同步交換
-
-訊號資料：
-
-- 將 BLE fragment 加入 `raw_buffer`
-- 每累積 232 bytes 切成一個封包
+- 將 BLE fragment 加入 streaming parser
+- 依 `AD DE TS01` 與 232-byte 長度恢復封包邊界
 - 呼叫 `decode_232_packet()`
 - 使用 `expand_packet_ticks()` 產生 13 個 sample tick
 - 拒絕時間倒退的封包
 - 透過 counter 偵測封包遺失
 - 第一次收到合法資料時啟用 Start 按鈕
-- 錄製中才把資料放入 GUI／寫檔 queue
+- 所有合法資料都放入 GUI queue，並標記封包當下是否正在錄製
 
 ### `_stream_ready()`
 
@@ -427,18 +386,13 @@ BLE 長時間工作迴圈：
 
 ## `sync_config.yaml`
 
-目前同步設定如下：
+即時錄製使用的時間設定如下：
 
 | 設定 | 用途 |
 |---|---|
-| `initial_exchanges: 24` | 開始錄製前交換 24 次 |
-| `exchange_interval_ms: 50` | 每次交換間隔 50 ms |
-| `minimum_initial_accepted: 6` | 至少 6 筆有效觀測 |
-| `background_interval_s: 5` | 每 5 秒背景校時 |
-| `background_exchanges: 3` | 每次背景校時交換 3 次 |
-| `final_exchanges: 10` | 停止前交換 10 次 |
-| `response_timeout_ms: 1000` | 單次回覆等待 1 秒 |
-| `lowest_rtt_fraction: 0.25` | 優先使用 RTT 最低的 25% 資料建模 |
+| `sensor_tick_hz: 32768` | 感測器額定 tick 頻率；已與 EXG_34DA4082 的實機量測比對 |
+
+YAML 內其他交換參數保留給獨立診斷工具；即時錄製流程不使用它們。
 
 ## 啟動入口
 
@@ -449,27 +403,57 @@ if __name__ == "__main__":
     BLESensor().start()
 ```
 
-## 目前已知問題：缺少 `time_sync`
+## `time_sync.py` 與韌體相容性
 
-程式匯入了以下 `time_sync` 元件：
+即時錄製程式只使用 `time_sync.py` 的 24-bit tick 展開、13 筆 sample 插值與
+YAML 設定驗證。跨過半個 tick 週期時會拒絕猜測 rollover 次數。低 RTT 校時
+與時鐘擬合功能僅供獨立診斷工具使用，不會在按下 Start 或 Stop 時執行。
 
-```python
-TickUnwrapper
-SyncObservation
-fit_clock
-anchor_epoch_ns
-expand_packet_ticks
-load_sync_config
-AmbiguousTickGap
-NoSyncObservations
+附帶舊韌體沒有 `TS01`、`SY01`、`SR01` 訊息，且其 232-byte 資料封包配置與這支接收程式不同，因此無法作為現行協議的依據。2026-09-30 已透過 usbipd / WSL 連線 EXG_34DA4082：收到合法 `TS01`，兩輪共 20 次 `SY01` 均收到對應的 `SR01`。與 Windows QPC 比對後，封包 tick 與同步 tick 的頻率分別約 32768.21 Hz 與 32767.80 Hz，支持目前設定的 `sensor_tick_hz: 32768`。
+
+同次測試發現 WSL `perf_counter_ns()` 的增長速度約為 Windows QPC 的 1.08333 倍，且啟動日期時間命令後有一次 tick / counter 重設。接收器會拒絕無法接續的 tick，診斷程式則分開分析重設前後的資料。此環境的絕對 `sample_timestamp_ns` 尚未驗證；修復 WSL 計時或改用 Windows 原生環境後需重測。時鐘擬合會保留長時間觀測到的實際斜率，不會把較大的 PC 時鐘偏差悄悄改回額定頻率。感測器時間戳究竟在 ADC 取樣、SPI 讀取或其他處理時點擷取，仍需現行韌體原始碼或協議說明才能確認。
+
+量測摘要保存在 [diagnostics/time_sync_verification_20260930.json](diagnostics/time_sync_verification_20260930.json)。
+
+後續 90 秒重測收到 1580 個合法 `TS01` 封包，41 次同步均收到回覆，沒有 counter 不連續或可見的封包 tick 缺口。以連續封包的累積取樣數比對 Windows QPC，量到約 250.466 Hz；前後半段分別約 250.467 / 250.463 Hz。這個計算不以 250 Hz 反推 tick 頻率，counter 的 `1～250` 循環只用於驗證封包順序。
+
+同輪 WSL 單調計時比 Windows QPC 快 8.3333%，即 Windows 每經過 60 秒，WSL 約經過 65 秒；WSL UTC 時鐘與 Windows UTC 相差約 -1.41～-3.89 秒，並有 3 次約 2.5 秒的回調。對 20 次未參與擬合的同步回覆，時間模型的 midpoint 殘差 RMS 約 1.67 ms，95% 絕對殘差約 3.33 ms。這是同步回覆的交叉檢查，沒有證明 ADC 取樣事件的絕對精度。詳細數據見 [diagnostics/time_sync_recheck_20260930.json](diagnostics/time_sync_recheck_20260930.json)。
+
+2026-10-01 重啟後再次比較 24 個 Windows QPC 樣本，WSL
+`perf_counter`/QPC 比率為 0.999892，先前的 8.333% 計時故障已不存在；短測
+最後的 WSL/Windows UTC 差約 0.85 ms。結果見
+[diagnostics/host_clock_recheck_20261001.json](diagnostics/host_clock_recheck_20261001.json)。
+
+開發板重新開機後完成 45 秒端到端驗證：收到 840 個連續 `TS01` 與
+20/20 個 `SR01`，沒有 counter/tick gap、duplicate 或 clock reset。WSL
+`perf_counter`/Windows QPC 比率為 0.9999973；實測取樣率約 250.303 Hz。
+production parser replay 840/840 封包全數解碼，沒有丟棄或殘留 byte。
+完整摘要見
+[diagnostics/time_sync_live_20261001.json](diagnostics/time_sync_live_20261001.json)。
+
+`FS_EXG = 250` 目前只作為顯示與濾波的額定取樣率。封包時間插值直接使用首尾 tick；同步模組中的 250 是 counter 循環範圍，並非每秒取樣數。
+
+## 實機診斷
+
+`diagnose_time_sync.py` 只需要 Bleak，不會啟動 GUI。先掃描具名裝置：
+
+```bash
+.venv/bin/python exg_program2/diagnose_time_sync.py
 ```
 
-但是目前資料夾、上層專案及虛擬環境裡都找不到 `time_sync.py` 或已安裝的 `time_sync` 模組。因此以目前的檔案內容直接啟動，會在 BLE 連線之前因 `ModuleNotFoundError: time_sync` 停止。
+在 WSL 連線已交接的藍牙介面，擷取通知、校時回覆並比較 Windows QPC：
 
-從呼叫方式可以判斷，這個缺少的模組負責：
+```bash
+.venv/bin/python exg_program2/diagnose_time_sync.py \
+  --address ED:19:34:DA:40:82 --set-device-time \
+  --duration 40 --exchanges 12 --interval 3 --windows-clock \
+  --output /tmp/exg_sync_probe.jsonl
+```
 
-- 展開 24-bit rollover tick
-- 將封包首尾 tick 插值成 13 個 sample tick
-- 根據低 RTT 觀測建立感測器 tick 到 PC 時間的線性模型
-- 將 PC monotonic time 錨定到 Unix epoch
-- 載入同步 YAML 設定
+`--set-device-time` 會送出既有的日期時間命令，裝置可能因此重設 tick；`--windows-clock` 僅適用可呼叫 Windows PowerShell 的 WSL。輸出檔必須尚未存在。`protocol_compatible` 只確認訊息格式符合目前接收器，並不代表同步精度或絕對時間已通過驗證。
+
+只測 Python 同步邏輯可執行：
+
+```bash
+.venv/bin/python -m unittest discover -s exg_program2/tests -v
+```
