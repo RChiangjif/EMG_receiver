@@ -1,0 +1,181 @@
+import asyncio
+import csv
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from emg_receiver.core.models import ExgBatch
+from emg_receiver.core.time_sync import ClockFit, SyncObservation
+from emg_receiver.plugins.base import PluginManifest
+from emg_receiver.recording.session import (
+    AcquisitionReadiness,
+    SessionManager,
+    SessionOverflow,
+    SessionStateError,
+)
+
+
+class FakeRecordingPlugin:
+    def __init__(self, *, fail_start=False, fail_stop=False):
+        self.fail_start = fail_start
+        self.fail_stop = fail_stop
+        self.started = False
+        self.stopped = False
+
+    async def on_session_start(self, _session):
+        if self.fail_start:
+            raise RuntimeError("camera writer failed")
+        self.started = True
+
+    async def on_session_stop(self, _session):
+        self.stopped = True
+        if self.fail_stop:
+            raise RuntimeError("camera finalize failed")
+
+
+def manifest(plugin_id: str) -> PluginManifest:
+    return PluginManifest(
+        id=plugin_id,
+        name=plugin_id,
+        version="1.0",
+        supports_recording=True,
+    )
+
+
+def batch() -> ExgBatch:
+    return ExgBatch(
+        sensor_ticks=np.array([1_000, 1_100], dtype=np.uint64),
+        counters=np.array([1, 2], dtype=np.uint8),
+        channels=np.array([
+            [0.1, 0.2],
+            [1.1, 1.2],
+            [2.1, 2.2],
+            [3.1, 3.2],
+        ]),
+        received_perf_ns=50,
+    )
+
+
+READY = AcquisitionReadiness(protocol=True, clock=True, waveform=True)
+
+
+class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_requires_protocol_clock_and_waveform_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory)
+            with self.assertRaisesRegex(SessionStateError, "clock"):
+                await manager.start(
+                    AcquisitionReadiness(protocol=True, clock=False, waveform=True)
+                )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_session_ids_are_unique_for_the_same_start_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory)
+            now = datetime(2026, 10, 4, 12, 0, tzinfo=timezone.utc)
+            first = await manager.start(READY, started_at=now)
+            await manager.stop(clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000))
+            second = await manager.start(READY, started_at=now)
+
+            self.assertEqual(first.directory.name, "20261004_120000_1")
+            self.assertEqual(second.directory.name, "20261004_120000_2")
+            await manager.stop(clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000))
+
+    async def test_plugin_start_failure_rolls_back_started_plugins_and_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = FakeRecordingPlugin()
+            second = FakeRecordingPlugin(fail_start=True)
+            manager = SessionManager(directory)
+
+            with self.assertRaisesRegex(RuntimeError, "camera writer failed"):
+                await manager.start(
+                    READY,
+                    participants=((manifest("first"), first), (manifest("second"), second)),
+                )
+
+            self.assertTrue(first.stopped)
+            self.assertEqual(manager.state, "idle")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    async def test_stop_writes_final_csv_clock_json_and_completed_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = FakeRecordingPlugin()
+            manager = SessionManager(directory, channel_indices=(0, 2))
+            session = await manager.start(
+                READY,
+                participants=((manifest("detector"), plugin),),
+                settings={"device_name": "EXG_34DA4082"},
+            )
+            manager.record_batch(batch())
+            await asyncio.sleep(0)
+
+            await manager.stop(
+                clock_fit=clock_fit(),
+                epoch_anchor=(1_000_000_000, 5_000_000),
+                observations=(SyncObservation(1, 4, 1_000, 1_000, 6, 0),),
+            )
+
+            with (session.directory / "exg" / "samples.csv").open(newline="") as source:
+                rows = list(csv.reader(source))
+            self.assertEqual(rows[0], ["timestamp_ns", "sensor_tick", "counter", "CH1", "CH3"])
+            self.assertEqual(rows[1][:3], ["1000000000", "1000", "1"])
+            self.assertEqual(rows[2][:3], ["1001000000", "1100", "2"])
+            sync = json.loads((session.directory / "exg" / "time_sync.json").read_text())
+            self.assertEqual(sync["fit"]["accepted_count"], 8)
+            state = json.loads((session.directory / "session.json").read_text())
+            self.assertEqual(state["schema_version"], 1)
+            self.assertEqual(state["state"], "completed")
+            self.assertEqual(state["plugins"][0]["id"], "detector")
+            self.assertTrue(plugin.stopped)
+            self.assertEqual(list(session.directory.rglob("*.tmp")), [])
+
+    async def test_interrupt_marks_manifest_and_keeps_finalized_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory)
+            session = await manager.start(READY)
+            manager.record_batch(batch())
+            await asyncio.sleep(0)
+
+            await manager.interrupt(
+                "BLE disconnected",
+                clock_fit=clock_fit(),
+                epoch_anchor=(1_000_000_000, 5_000_000),
+            )
+
+            state = json.loads((session.directory / "session.json").read_text())
+            self.assertEqual(state["state"], "interrupted")
+            self.assertEqual(state["failure_reason"], "BLE disconnected")
+            self.assertTrue((session.directory / "exg" / "samples.csv").exists())
+
+    async def test_lossless_writer_queue_overflow_is_explicit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory, writer_queue_capacity=1)
+            await manager.start(READY)
+            manager.record_batch(batch())
+
+            with self.assertRaises(SessionOverflow):
+                manager.record_batch(batch())
+
+            self.assertEqual(manager.state, "failed")
+            await manager.interrupt(
+                "writer overflow",
+                clock_fit=clock_fit(),
+                epoch_anchor=(1_000_000_000, 5_000_000),
+            )
+
+
+def clock_fit() -> ClockFit:
+    return ClockFit(
+        ns_per_tick=10_000,
+        tick_origin=1_000,
+        pc_origin_ns=5_000_000,
+        accepted_count=8,
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()
