@@ -14,7 +14,9 @@ import os
 import re
 import signal
 import struct
+import tempfile
 import time
+from array import array
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import NamedTuple
 from bleak import BleakClient, BleakScanner
@@ -29,9 +31,11 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from datetime import datetime
 from pathlib import Path
 from scipy.signal import butter, filtfilt
-from time_sync import (TickUnwrapper, expand_packet_ticks, load_sync_config,
-                       AmbiguousTickGap)
-from protocol import DataFrame, NUSStreamParser, build_datetime_command
+from time_sync import (TickUnwrapper, SyncObservation, expand_packet_ticks,
+                       fit_clock, load_sync_config, anchor_epoch_ns,
+                       AmbiguousTickGap, NoSyncObservations)
+from protocol import (DataFrame, SyncResponse, NUSStreamParser,
+                      build_datetime_command, build_sync_request)
 
 # =====================================================
 # Constants
@@ -221,7 +225,7 @@ class RecordingSession:
         self.csv_finalized = False
         self._file = None
         self._writer = None
-        self._first_tick = None
+        self._ticks = array("Q")
 
     def start(
         self,
@@ -263,10 +267,7 @@ class RecordingSession:
         self._file = self.csv_path.open("x", newline="", encoding="utf-8")
         try:
             self._writer = csv.writer(self._file)
-            self._writer.writerow([
-                "sample_timestamp_ns",
-                *[label for _, label in self.channels],
-            ])
+            self._writer.writerow([label for _, label in self.channels])
             self._file.flush()
         except (OSError, ValueError):
             incomplete_path = self.csv_path
@@ -287,12 +288,12 @@ class RecordingSession:
         else:
             self.start_time = start_time
         self.sample_count = 0
-        self._first_tick = None
+        self._ticks = array("Q")
         self.csv_finalized = False
         self.is_active = True
         return self.csv_path
 
-    def write_exg_packet(self, exg, sample_ticks, *, sensor_tick_hz):
+    def write_exg_packet(self, exg, sample_ticks):
         if not self.is_active:
             raise RuntimeError("Cannot write samples without an active recording")
 
@@ -302,18 +303,9 @@ class RecordingSession:
             raise ValueError("All EXG channels in a packet must have the same sample count")
         if len(sample_ticks) != packet_length:
             raise ValueError("EXG rows and sample ticks differ")
-        if self._first_tick is None and sample_ticks:
-            self._first_tick = sample_ticks[0]
-
         for sample_index in range(packet_length):
-            timestamp_ns = self.start_epoch_ns + round(
-                (sample_ticks[sample_index] - self._first_tick)
-                * 1_000_000_000
-                / sensor_tick_hz
-            )
             self._writer.writerow(
                 [
-                    timestamp_ns,
                     *[
                         channel_samples[sample_index]
                         for channel_samples in selected
@@ -322,9 +314,10 @@ class RecordingSession:
             )
 
         self._file.flush()
+        self._ticks.extend(sample_ticks)
         self.sample_count += packet_length
 
-    def stop(self, stop_time=None, *, sensor_tick_hz):
+    def stop(self, stop_time=None, *, fit, epoch_anchor):
         if not self.is_active:
             raise RuntimeError("No recording is active")
 
@@ -346,16 +339,51 @@ class RecordingSession:
 
         if csv_error is not None:
             raise csv_error
-        self.csv_finalized = True
+
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                newline="",
+                encoding="utf-8",
+                dir=self.csv_path.parent,
+                suffix=".tmp",
+                delete=False,
+            ) as output:
+                temporary_path = Path(output.name)
+                writer = csv.writer(output)
+                with self.csv_path.open(newline="", encoding="utf-8") as source:
+                    reader = csv.reader(source)
+                    writer.writerow(["sample_timestamp_ns", *next(reader)])
+                    written_count = 0
+                    for row, tick in zip(reader, self._ticks):
+                        timestamp_ns = anchor_epoch_ns(
+                            epoch_anchor[0],
+                            epoch_anchor[1],
+                            fit.pc_ns(tick),
+                        )
+                        writer.writerow([timestamp_ns, *row])
+                        written_count += 1
+                    if (
+                        written_count != self.sample_count
+                        or next(reader, None) is not None
+                    ):
+                        raise ValueError("EXG row and tick counts differ")
+            os.replace(temporary_path, self.csv_path)
+            self.csv_finalized = True
+            self._ticks = array("Q")
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
         timing_text = "\n".join([
             f"Sample length: {self.sample_count}",
             f"Start time: {self.start_time:%Y/%m/%d %H:%M:%S}",
             f"Stop time: {stop_time:%Y/%m/%d %H:%M:%S}",
-            (
-                "Timestamp basis: first recorded sensor tick anchored to "
-                f"Start time at nominal {sensor_tick_hz} Hz (no clock sync)"
-            ),
+            "Clock sync: SY01/SR01",
+            f"Accepted exchanges: {fit.accepted_count}",
+            f"Clock skew: {fit.skew_ppm:.3f} ppm",
+            f"Fitted sensor tick rate: {1_000_000_000 / fit.ns_per_tick:.6f} Hz",
         ])
         with self.timing_path.open("x", encoding="utf-8") as timing_file:
             timing_file.write(f"{timing_text}\n")
@@ -471,8 +499,17 @@ class BLESensor:
         self.last_sensor_tick = None
         self.last_counter = None
         self.protocol_ready = False
+        self.clock_sync_ready = False
         self.ble_loop = None
         self.client = None
+        self.pending_sync = {}
+        self.next_sync_id = 0
+        self.next_burst_id = 0
+        self.observations = []
+        self.epoch_anchor = None
+        self.background_future = None
+        self.warmup_task = None
+        self.sync_future = None
         self.close_after_stop = False
         self.recording_state = "ready"
         self.active_session_directory = None
@@ -595,6 +632,18 @@ class BLESensor:
         if not (self.protocol_ready and self.client is not None):
             self.status_label.config(text="Waiting for compatible TS01 stream", fg="#B00020")
             return
+        if not self.clock_sync_ready:
+            self.status_label.config(
+                text="Waiting for synchronized device clock",
+                fg="#B00020",
+            )
+            return
+        if self.filter_ready_sample_index is None:
+            self.status_label.config(
+                text="Waiting for 10-second waveform/time calibration",
+                fg="#8B6508",
+            )
+            return
         if self.recording_state != "ready":
             return
         start_epoch_ns = (
@@ -649,11 +698,17 @@ class BLESensor:
         self.recording_state = "recording"
         self.record_button.config(text="Stop", state=tk.NORMAL)
         self.status_label.config(text=f"Recording to {csv_path}", fg="#006400")
+        loop = self.ble_loop
+        if loop is not None and loop.is_running():
+            self.background_future = asyncio.run_coroutine_threadsafe(
+                self._background_sync_loop(),
+                loop,
+            )
         self._update_recording_markers()
         self.canvas.draw_idle()
         print(f"Recording started: {csv_path}", flush=True)
 
-    def stop_recording(self, stop_time=None):
+    def stop_recording(self, stop_time=None, *, final_sync=True):
         if self.recording_state != "recording":
             return
         stop_epoch_ns = (
@@ -676,6 +731,10 @@ class BLESensor:
         self._update_recording_markers()
         self.canvas.draw_idle()
 
+        if self.background_future is not None:
+            self.background_future.cancel()
+            self.background_future = None
+
         state_error = None
         if (
             self.active_session_directory is not None
@@ -691,12 +750,36 @@ class BLESensor:
             except OSError as exc:
                 state_error = exc
 
+        loop = self.ble_loop
+        if (
+            loop is not None
+            and loop.is_running()
+            and self.client is not None
+            and self.clock_sync_ready
+            and final_sync
+        ):
+            self.status_label.config(text="Final clock synchronization...", fg="#8B6508")
+            self.sync_future = asyncio.run_coroutine_threadsafe(
+                self._final_sync(stop_time, state_error),
+                loop,
+            )
+            return
+        self._finish_stop(stop_time, state_error)
+
+    def _finish_stop(self, stop_time, state_error):
+        """Fit all clock observations and finalize the timestamped CSV."""
         try:
+            fit = fit_clock(
+                list(self.observations),
+                self.sync_config.lowest_rtt_fraction,
+                self.sync_config.sensor_tick_hz,
+            )
             result = self.recorder.stop(
                 stop_time,
-                sensor_tick_hz=self.sync_config.sensor_tick_hz,
+                fit=fit,
+                epoch_anchor=self.epoch_anchor,
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, NoSyncObservations) as exc:
             if not self.recorder.is_active:
                 self.recording_state = "ready"
                 self.record_button.config(text="Start", state=tk.NORMAL if self.protocol_ready else tk.DISABLED)
@@ -725,23 +808,23 @@ class BLESensor:
         self.recording_state = "ready"
         self.record_button.config(text="Start", state=tk.NORMAL if self.protocol_ready else tk.DISABLED)
         if state_error is None:
-            status = f"Saved to {result.csv_path.parent}"
+            status = (
+                f"Saved to {result.csv_path.parent}; "
+                f"accepted {fit.accepted_count}, skew {fit.skew_ppm:.1f} ppm"
+            )
             status_color = "#006400"
         else:
             status = f"EXG saved, but camera stop signal failed: {state_error}"
             status_color = "#B00020"
         self.status_label.config(text=status, fg=status_color)
         print(f"Recording saved: {result.csv_path}", flush=True)
+        self.sync_future = None
         if self.close_after_stop:
             self._destroy_window()
 
     def _write_raw_exg(self, exg, sample_ticks):
         try:
-            self.recorder.write_exg_packet(
-                exg,
-                sample_ticks,
-                sensor_tick_hz=self.sync_config.sensor_tick_hz,
-            )
+            self.recorder.write_exg_packet(exg, sample_ticks)
         except (OSError, ValueError) as exc:
             self.capture_active = False
             self.recorder.abort()
@@ -780,6 +863,7 @@ class BLESensor:
             and self.exg_samples_received >= WIN_EXG
         ):
             self.filter_ready_sample_index = self.total_exg_samples_received
+            self._filter_calibration_ready()
         return True
 
     def _drain_data_queue(self):
@@ -878,6 +962,17 @@ class BLESensor:
 
     def _destroy_window(self):
         self.exit_flag = True
+        if self.warmup_task is not None:
+            loop = self.ble_loop
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self.warmup_task.cancel)
+            self.warmup_task = None
+        if self.sync_future is not None:
+            self.sync_future.cancel()
+            self.sync_future = None
+        if self.background_future is not None:
+            self.background_future.cancel()
+            self.background_future = None
         self._request_ble_disconnect(wait=True)
         try:
             self.root.after_cancel(self.after_id)
@@ -915,7 +1010,7 @@ class BLESensor:
     def _finish_signal_shutdown(self):
         """Run signal cleanup from Tk's event loop without waiting on BlueZ."""
         if self.recording_state == "recording":
-            self.stop_recording()
+            self.stop_recording(final_sync=False)
         else:
             with self.capture_lock:
                 self.capture_active = False
@@ -1046,6 +1141,182 @@ class BLESensor:
         if not self.exit_flag:
             self.root.after(0, lambda: callback(*args))
 
+    async def _one_exchange(self, burst_id):
+        """Perform one correlated SY01/SR01 clock exchange."""
+        sync_id = self.next_sync_id & 0xFFFF
+        self.next_sync_id += 1
+        future = self.ble_loop.create_future()
+        self.pending_sync[sync_id] = future
+        p1 = time.perf_counter_ns()
+        try:
+            await self.client.write_gatt_char(
+                self.RX_UUID,
+                build_sync_request(sync_id),
+                response=False,
+            )
+            m2_raw, m3_raw, p4 = await asyncio.wait_for(
+                future,
+                self.sync_config.response_timeout_ms / 1000,
+            )
+            m2, m3 = self._unwrap_sync_response_ticks(m2_raw, m3_raw, p4)
+            return SyncObservation(sync_id, p1, m2, m3, p4, burst_id)
+        finally:
+            self.pending_sync.pop(sync_id, None)
+
+    def _unwrap_sync_response_ticks(self, m2_raw, m3_raw, response_perf_ns):
+        """Place SR01 ticks in the shared epoch despite callback scheduling."""
+        if not 0 <= m3_raw < 1 << 24:
+            raise AmbiguousTickGap("Sync response contains a non-24-bit tick")
+        projection_perf_ns = response_perf_ns
+        if self.tick_unwrapper.latest_host_ns is not None:
+            projection_perf_ns = max(
+                projection_perf_ns,
+                self.tick_unwrapper.latest_host_ns,
+            )
+        m2 = self.tick_unwrapper.project(m2_raw, projection_perf_ns)
+        service_ticks = (m3_raw - m2_raw) & ((1 << 24) - 1)
+        if service_ticks >= 1 << 23:
+            raise AmbiguousTickGap("Sync response tick interval is ambiguous")
+        m3 = m2 + service_ticks
+        if m3 > self.tick_unwrapper.latest:
+            self.tick_unwrapper.latest = m3
+            self.tick_unwrapper.latest_host_ns = projection_perf_ns
+        return m2, m3
+
+    async def run_sync_burst(self, client, count, burst_id, progress=None):
+        """Collect the successful exchanges from one serialized sync burst."""
+        if self.client is not client:
+            raise ConnectionError("BLE connection changed")
+        if not hasattr(self, "sync_lock"):
+            self.sync_lock = asyncio.Lock()
+        completed = []
+        async with self.sync_lock:
+            for index in range(count):
+                if self.client is not client:
+                    raise ConnectionError("BLE disconnected")
+                try:
+                    completed.append(await self._one_exchange(burst_id))
+                except (asyncio.TimeoutError, AmbiguousTickGap, OSError) as exc:
+                    print(f"Sync exchange {index + 1}/{count}: {exc}", flush=True)
+                if progress is not None:
+                    self._ui(progress, index + 1, count)
+                if index + 1 < count:
+                    await asyncio.sleep(
+                        self.sync_config.exchange_interval_ms / 1000
+                    )
+        return completed
+
+    def _show_initial_sync_progress(self, done, total):
+        if not self.clock_sync_ready:
+            self.status_label.config(
+                text=f"Synchronizing device clock ({done}/{total})...",
+                fg="#8B6508",
+            )
+
+    async def _establish_initial_sync(self, client):
+        """Fit the initial device-to-PC clock model before recording."""
+        self.clock_sync_ready = False
+        self.observations = []
+        burst_id = self.next_burst_id
+        self.next_burst_id += 1
+        observed = await self.run_sync_burst(
+            client,
+            self.sync_config.initial_exchanges,
+            burst_id,
+            self._show_initial_sync_progress,
+        )
+        fit = fit_clock(
+            observed,
+            self.sync_config.lowest_rtt_fraction,
+            self.sync_config.sensor_tick_hz,
+        )
+        if fit.accepted_count < self.sync_config.minimum_initial_accepted:
+            raise ValueError(
+                f"Only {fit.accepted_count} accepted clock exchanges"
+            )
+        before_ns = time.perf_counter_ns()
+        epoch_ns = time.time_ns()
+        after_ns = time.perf_counter_ns()
+        self.observations = observed
+        self.epoch_anchor = (epoch_ns, (before_ns + after_ns) // 2)
+        self.clock_sync_ready = True
+        print(
+            "Initial clock sync ready: "
+            f"accepted {fit.accepted_count}, skew {fit.skew_ppm:.1f} ppm",
+            flush=True,
+        )
+        self._ui(self._clock_sync_ready)
+        return fit
+
+    async def _background_sync_loop(self):
+        """Refine the clock-rate estimate while a recording is active."""
+        try:
+            while self.recording_state == "recording" and self.client is not None:
+                await asyncio.sleep(self.sync_config.background_interval_s)
+                if self.recording_state != "recording" or self.client is None:
+                    break
+                burst_id = self.next_burst_id
+                self.next_burst_id += 1
+                observed = await self.run_sync_burst(
+                    self.client,
+                    self.sync_config.background_exchanges,
+                    burst_id,
+                )
+                self.observations.extend(observed)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError) as exc:
+            print(f"Background clock sync: {exc}", flush=True)
+
+    async def _warmup_sync_loop(self, client):
+        """Use the ten-second waveform warm-up to collect clock observations."""
+        try:
+            while (
+                self.recording_state == "ready"
+                and self.client is client
+                and self.filter_ready_sample_index is None
+            ):
+                await asyncio.sleep(self.sync_config.background_interval_s)
+                if (
+                    self.recording_state != "ready"
+                    or self.client is not client
+                    or self.filter_ready_sample_index is not None
+                ):
+                    break
+                burst_id = self.next_burst_id
+                self.next_burst_id += 1
+                observed = await self.run_sync_burst(
+                    client,
+                    self.sync_config.background_exchanges,
+                    burst_id,
+                )
+                self.observations.extend(observed)
+                print(
+                    "Warm-up clock sync: "
+                    f"received {len(observed)}/{self.sync_config.background_exchanges}",
+                    flush=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError) as exc:
+            print(f"Warm-up clock sync: {exc}", flush=True)
+
+    async def _final_sync(self, stop_time, state_error):
+        """Collect endpoint observations, then finalize from the Tk thread."""
+        try:
+            if self.client is not None and self.clock_sync_ready:
+                burst_id = self.next_burst_id
+                self.next_burst_id += 1
+                observed = await self.run_sync_burst(
+                    self.client,
+                    self.sync_config.final_exchanges,
+                    burst_id,
+                )
+                self.observations.extend(observed)
+        except (ConnectionError, OSError) as exc:
+            print(f"Final clock sync fallback: {exc}", flush=True)
+        self._ui(self._finish_stop, stop_time, state_error)
+
     async def ble_task(self):
         while not self.exit_flag:
             try:
@@ -1062,6 +1333,11 @@ class BLESensor:
                     self.last_counter = None
                     self.stream_parser.reset()
                     self.protocol_ready = False
+                    self.clock_sync_ready = False
+                    self.observations = []
+                    self.epoch_anchor = None
+                    self.exg_samples_received = 0
+                    self.filter_ready_sample_index = None
                     # The development firmware resets its RTC/sample counter
                     # when it accepts the legacy calendar command.  Send that
                     # command before subscribing, otherwise a few pre-reset
@@ -1075,8 +1351,12 @@ class BLESensor:
                     await client.start_notify(self.TX_UUID, self.notify_handler)
                     print(
                         f"Connected to {self.device_name}; waiting for "
-                        "a compatible TS01 stream...",
+                        "a compatible TS01 stream and synchronizing clocks...",
                         flush=True,
+                    )
+                    await self._establish_initial_sync(client)
+                    self.warmup_task = asyncio.create_task(
+                        self._warmup_sync_loop(client)
                     )
 
                     while not self.exit_flag:
@@ -1088,13 +1368,22 @@ class BLESensor:
                         flush=True,
                     )
             finally:
+                if self.warmup_task is not None:
+                    self.warmup_task.cancel()
+                    self.warmup_task = None
                 self.client = None
+                self.clock_sync_ready = False
+                for future in self.pending_sync.values():
+                    if not future.done():
+                        future.set_exception(ConnectionError("BLE disconnected"))
+                self.pending_sync.clear()
                 self._ui(self._connection_lost)
             if not self.exit_flag:
                 await asyncio.sleep(1)
 
     def _connection_lost(self):
         self.protocol_ready = False
+        self.clock_sync_ready = False
         self.record_button.config(state=tk.DISABLED)
         if self.recording_state == "recording":
             self.stop_recording()
@@ -1102,6 +1391,7 @@ class BLESensor:
             self.status_label.config(text="BLE disconnected", fg="#B00020")
 
     def _clock_lost(self):
+        self.clock_sync_ready = False
         if self.recording_state == "recording":
             self.stop_recording()
         else:
@@ -1113,6 +1403,22 @@ class BLESensor:
         with self.capture_lock:
             messages = self.stream_parser.feed(data, received_perf_ns)
             for message in messages:
+                if isinstance(message, SyncResponse):
+                    future = self.pending_sync.get(message.sync_id)
+                    if future is not None and not future.done():
+                        def complete_response(
+                            pending=future,
+                            response=message,
+                        ):
+                            if not pending.done():
+                                pending.set_result((
+                                    response.m2,
+                                    response.m3,
+                                    response.received_perf_ns,
+                                ))
+
+                        self.ble_loop.call_soon_threadsafe(complete_response)
+                    continue
                 if not isinstance(message, DataFrame):
                     continue
                 pkt = np.frombuffer(message.payload, dtype=np.uint8)
@@ -1155,8 +1461,44 @@ class BLESensor:
                 self.root.deiconify()
                 self.root.lift()
                 self.window_visible = True
-            self.record_button.config(state=tk.NORMAL)
-            self.status_label.config(text="Ready", fg="#006400")
+            self._refresh_recording_readiness()
+
+    def _clock_sync_ready(self):
+        self._refresh_recording_readiness()
+
+    def _filter_calibration_ready(self):
+        if self.filter_ready_sample_index is not None:
+            print(
+                f"Waveform/time warm-up ready: {WIN_EXG} samples, "
+                f"{len(getattr(self, 'observations', []))} clock exchanges",
+                flush=True,
+            )
+        self._refresh_recording_readiness()
+
+    def _refresh_recording_readiness(self):
+        if (
+            getattr(self, "recording_state", None) == "ready"
+            and getattr(self, "client", None) is not None
+            and getattr(self, "protocol_ready", False)
+        ):
+            if not self.clock_sync_ready:
+                self.record_button.config(state=tk.DISABLED)
+                self.status_label.config(
+                    text="Synchronizing device clock...",
+                    fg="#8B6508",
+                )
+            elif self.filter_ready_sample_index is None:
+                self.record_button.config(state=tk.DISABLED)
+                self.status_label.config(
+                    text="Collecting 10-second waveform/time calibration...",
+                    fg="#8B6508",
+                )
+            else:
+                self.record_button.config(state=tk.NORMAL)
+                self.status_label.config(
+                    text="Ready (waveform and clock synchronized)",
+                    fg="#006400",
+                )
 
 # =====================================================
 if __name__ == "__main__":

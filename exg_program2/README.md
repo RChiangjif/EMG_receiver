@@ -12,7 +12,9 @@
 ```
 
 主要程式是 `realtime_exg_custom_sync.py`，感測器額定 tick 頻率位於
-`sync_config.yaml`。錄製按鈕不執行 `SY01`／`SR01` 時鐘同步。
+`sync_config.yaml`。連線後會先執行 `SY01`／`SR01` 初始同步，並利用波形累積
+2500 samples 的約 10 秒 warm-up 繼續同步；錄製期間維持背景同步，Stop 後
+再做最後一輪同步，以校正板端與 PC 的 offset 及速度差。
 實機逆向確認的 byte-level 格式見 [PROTOCOL.md](PROTOCOL.md)。
 
 ## 一鍵啟動
@@ -60,7 +62,7 @@ frame index 對到實際 Unix nanosecond。相機時間檔另外保存第一個�
 
 ## 主要資料規格
 
-- 額定取樣率：250 Hz。CSV 第一筆資料以按下 Start 的系統時間為基準，後續時間戳依感測器 tick 與額定 `32768 Hz` 換算。
+- 額定取樣率：250 Hz。CSV timestamp 由 `SY01`／`SR01` clock fit 將感測器 tick 映射到 PC Unix nanosecond；超過 30 秒的觀測會估計實際速度差。
 - BLE 封包通道數：4；目前接收端只啟用 CH1
 - 每個 BLE 資料封包：232 bytes
 - 每個封包含每通道 13 筆取樣
@@ -129,7 +131,7 @@ CH4_ENABLED = False
 2. 自動補上 `.csv`。
 3. 建立輸出資料夾。
 4. 防止覆蓋既有檔案。
-5. 建立 CSV，寫入 `sample_timestamp_ns` 與通道名稱。
+5. 建立暫存格式 CSV；完成 clock fit 後才加入最終 `sample_timestamp_ns`。
 
 由 GUI Start 建立 session 時，固定使用以下錄製資訊檔名：
 
@@ -137,18 +139,20 @@ CH4_ENABLED = False
 exg_recordingTime.txt
 ```
 
-### `write_exg_packet(exg, sample_ticks, sensor_tick_hz=...)`
+### `write_exg_packet(exg, sample_ticks)`
 
 把一個封包的 13 筆資料寫入 CSV：
 
 - 只寫設定中選取的通道
 - 每一個 sample 寫一列
-- 以第一筆 tick 對齊 Start 時間，直接寫入每筆 sample 的 nanosecond timestamp
+- 保存每筆 sample 的展開後感測器 tick，供 Stop 時統一套用 clock fit
 - 保存的是未濾波資料
 
-### `stop(stop_time, sensor_tick_hz=...)`
+### `stop(stop_time, fit, epoch_anchor)`
 
-立即 flush 並關閉 CSV，再寫入錄製起訖時間的 sidecar 檔；不執行同步交換，也不重新處理整份 CSV。
+關閉原始 CSV，使用全部初始、背景與結束同步 observations 擬合 tick-to-PC
+模型，再以暫存檔原子重寫最終 CSV。`exg_recordingTime.txt` 會記錄 accepted
+exchanges、clock skew 與擬合後的 sensor tick rate。
 
 最終 CSV 格式大致如下：
 
@@ -240,16 +244,21 @@ Start／Stop 按鈕的入口：
 開始錄製前先確認：
 
 - 已收到相容的 `TS01` 串流
+- 初始 `SY01`／`SR01` clock fit 已達最低 accepted 門檻
+- 已累積 2500 samples，完成約 10 秒波形與時間同步 warm-up
 - BLE client 存在
 - 狀態是 `ready`
 
 按下後立即建立 CSV、開啟 `capture_active`、把按鈕改成 Stop，並在圖上
-留下紅色實線。既有圖形緩衝區與濾波資料不會清空或重啟。
+留下紅色實線，同時每隔設定秒數執行背景 clock sync。Start 在 warm-up 完成
+前保持停用；既有圖形緩衝區與濾波資料不會清空或重啟。
 
 ### `stop_recording(stop_time=None)`
 
 停止把新資料標記為錄製資料，把 queue 裡尚未寫入的錄製封包全部寫完，
-立即關閉 CSV，並在圖上留下紅色虛線。即時圖與濾波狀態繼續更新。
+立即將 `session.json` 標記為 stopped 讓 camera 停止，然後非同步執行最後
+一輪 clock sync、擬合完整錄製區間的速度差並完成 CSV。即時圖與濾波狀態
+繼續更新。
 
 ### `_write_raw_exg(exg, sample_ticks)`
 
@@ -382,7 +391,9 @@ notification 視為 byte stream，能處理切片、合併與雜訊；錄製程�
 
 ### `_stream_ready()`
 
-收到第一個合法 `TS01` 封包後，啟用 Start 按鈕並將狀態顯示為 Ready。
+收到第一個合法 `TS01` 封包後顯示監看視窗；只有初始 clock sync 也成功後
+且累積滿 2500 samples 後，才啟用 Start 按鈕並顯示
+`Ready (waveform and clock synchronized)`。
 
 ## `sync_config.yaml`
 
@@ -391,8 +402,13 @@ notification 視為 byte stream，能處理切片、合併與雜訊；錄製程�
 | 設定 | 用途 |
 |---|---|
 | `sensor_tick_hz: 32768` | 感測器額定 tick 頻率；已與 EXG_34DA4082 的實機量測比對 |
-
-YAML 內其他交換參數保留給獨立診斷工具；即時錄製流程不使用它們。
+| `initial_exchanges: 24` | 連線後建立初始 offset 的交換次數 |
+| `minimum_initial_accepted: 6` | 未達此門檻時不開放錄製 |
+| `background_interval_s: 5` | 10 秒 warm-up 與錄製期間的背景同步週期 |
+| `background_exchanges: 3` | 每次背景 burst 的交換數 |
+| `final_exchanges: 10` | Stop 後補強區間終點 clock fit 的交換數 |
+| `response_timeout_ms: 1000` | 單次 `SR01` 等待上限 |
+| `lowest_rtt_fraction: 0.25` | 每個 burst 僅使用最低 RTT 的比例 |
 
 ## 啟動入口
 
@@ -405,9 +421,10 @@ if __name__ == "__main__":
 
 ## `time_sync.py` 與韌體相容性
 
-即時錄製程式只使用 `time_sync.py` 的 24-bit tick 展開、13 筆 sample 插值與
-YAML 設定驗證。跨過半個 tick 週期時會拒絕猜測 rollover 次數。低 RTT 校時
-與時鐘擬合功能僅供獨立診斷工具使用，不會在按下 Start 或 Stop 時執行。
+即時錄製程式使用 `time_sync.py` 的 24-bit tick 展開、13 筆 sample 插值、
+低 RTT observation 篩選、clock fit 與 monotonic-to-epoch 轉換。跨過半個 tick
+週期時會拒絕猜測 rollover 次數。初始同步不足時 Start 維持停用；背景交換
+失敗時保留既有 observations，Stop 的最後同步失敗時仍以先前模型完成檔案。
 
 附帶舊韌體沒有 `TS01`、`SY01`、`SR01` 訊息，且其 232-byte 資料封包配置與這支接收程式不同，因此無法作為現行協議的依據。2026-09-30 已透過 usbipd / WSL 連線 EXG_34DA4082：收到合法 `TS01`，兩輪共 20 次 `SY01` 均收到對應的 `SR01`。與 Windows QPC 比對後，封包 tick 與同步 tick 的頻率分別約 32768.21 Hz 與 32767.80 Hz，支持目前設定的 `sensor_tick_hz: 32768`。
 
