@@ -37,6 +37,11 @@ class FakeRecordingPlugin:
             raise RuntimeError("camera finalize failed")
 
 
+class FailingWriter:
+    def writerow(self, _row):
+        raise OSError("disk full")
+
+
 def manifest(plugin_id: str) -> PluginManifest:
     return PluginManifest(
         id=plugin_id,
@@ -166,6 +171,28 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
                 clock_fit=clock_fit(),
                 epoch_anchor=(1_000_000_000, 5_000_000),
             )
+
+    async def test_writer_failure_interrupts_instead_of_hanging_or_completing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory)
+            session = await manager.start(READY)
+            manager._raw_writer = FailingWriter()
+
+            manager.record_batch(batch())
+            await asyncio.sleep(0)
+
+            self.assertEqual(manager.state, "failed")
+            completed = await asyncio.wait_for(
+                manager.stop(
+                    clock_fit=clock_fit(),
+                    epoch_anchor=(1_000_000_000, 5_000_000),
+                ),
+                timeout=1,
+            )
+            state = json.loads((session.directory / "session.json").read_text())
+            self.assertIs(completed, session)
+            self.assertEqual(state["state"], "interrupted")
+            self.assertIn("disk full", state["failure_reason"])
 
 
 def clock_fit() -> ClockFit:

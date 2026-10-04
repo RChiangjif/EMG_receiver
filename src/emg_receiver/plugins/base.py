@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from emg_receiver.runtime.event_bus import EventBus, LossPolicy, Subscription
 
@@ -79,10 +79,17 @@ class PluginStatus:
 
 
 class PluginContext:
-    def __init__(self, plugin_id: str, bus: EventBus, settings: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        plugin_id: str,
+        bus: EventBus,
+        settings: dict[str, Any] | None = None,
+        error_handler: Callable[[Exception], None] | None = None,
+    ) -> None:
         self.plugin_id = plugin_id
         self.bus = bus
         self.settings = settings or {}
+        self._error_handler = error_handler
 
     def subscribe(
         self,
@@ -95,6 +102,10 @@ class PluginContext:
 
     def publish(self, stream: str, value: Any) -> None:
         self.bus.publish(stream, value)
+
+    def report_error(self, error: Exception) -> None:
+        if self._error_handler is not None:
+            self._error_handler(error)
 
 
 class Plugin(Protocol):

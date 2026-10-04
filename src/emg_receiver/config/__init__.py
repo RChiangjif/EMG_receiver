@@ -47,11 +47,11 @@ class ConfigStore:
             if not isinstance(saved, dict):
                 raise ValueError("configuration must be a YAML mapping")
             settings = _deep_merge(settings, saved)
-        _validate(settings)
+        validate_settings(settings)
         return settings
 
     def save(self, settings: dict[str, Any]) -> None:
-        _validate(settings)
+        validate_settings(settings)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         with temporary.open("w", encoding="utf-8") as output:
@@ -69,7 +69,7 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _validate(settings: dict[str, Any]) -> None:
+def validate_settings(settings: dict[str, Any]) -> None:
     if "device_name" in settings and (
         not isinstance(settings["device_name"], str) or not settings["device_name"].strip()
     ):

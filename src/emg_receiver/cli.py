@@ -43,6 +43,7 @@ def build_services(
         PACKAGE_ROOT / "plugins" / "builtin",
         bus,
         settings=settings["plugin_settings"],
+        on_error=sessions.add_warning,
     )
     plugins.discover()
     receiver = ReceiverService(

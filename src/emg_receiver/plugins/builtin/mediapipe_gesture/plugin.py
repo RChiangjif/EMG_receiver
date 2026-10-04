@@ -87,9 +87,15 @@ class MediaPipeGesturePlugin:
         self._output_temp = None
 
     async def _run(self) -> None:
-        while True:
-            frame = await self._subscription.get()
-            self.process_frame(frame)
+        try:
+            while True:
+                frame = await self._subscription.get()
+                self.process_frame(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self._context is not None:
+                self._context.report_error(error)
 
     def process_frame(self, frame) -> GestureObservation:
         if self._recognizer is None or self._context is None:

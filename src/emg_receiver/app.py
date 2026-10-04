@@ -12,8 +12,11 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from emg_receiver.config import validate_settings
+
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
+INTERNAL_EVENT_STREAMS = {"exg.samples", "camera.frames", "camera.preview"}
 
 
 @dataclass
@@ -103,7 +106,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         finally:
             services.plugins.set_mutations_locked(False)
             for status in reversed(services.plugins.statuses()):
-                if status.state == "running":
+                if status.state in {"running", "error"}:
                     try:
                         await services.plugins.disable(status.manifest.id)
                     except Exception:
@@ -148,6 +151,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
     async def plugin_state(plugin_id: str, request: PluginStateRequest):
         if services.sessions.state != "idle":
             raise HTTPException(status_code=409, detail="plugins are locked while recording")
+        services.plugins.set_mutations_locked(False)
         try:
             if request.enabled:
                 await services.plugins.enable(plugin_id)
@@ -173,13 +177,19 @@ def create_app(services: RuntimeServices) -> FastAPI:
             not channels or any(index not in range(4) for index in channels)
         ):
             raise HTTPException(status_code=422, detail="channels must contain 0..3")
-        services.settings.update(updates)
+        candidate = {**services.settings, **updates}
+        try:
+            validate_settings(candidate)
+            if services.settings_store is not None:
+                services.settings_store.save(candidate)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        services.settings.clear()
+        services.settings.update(candidate)
         if "device_name" in updates:
             services.receiver.device_name = updates["device_name"]
         if "plugin_settings" in updates:
             services.plugins.settings = updates["plugin_settings"]
-        if services.settings_store is not None:
-            services.settings_store.save(services.settings)
         return services.settings
 
     @app.post("/api/v1/sessions", status_code=201)
@@ -217,7 +227,12 @@ def create_app(services: RuntimeServices) -> FastAPI:
             raise HTTPException(status_code=500, detail=str(error)) from error
         finally:
             services.plugins.set_mutations_locked(False)
-        return {"id": context.session_id, "state": "completed"}
+        return {
+            "id": context.session_id,
+            "state": "interrupted"
+            if getattr(context, "failure_reason", None)
+            else "completed",
+        }
 
     @app.websocket("/api/v1/events")
     async def events(websocket: WebSocket):
@@ -229,6 +244,8 @@ def create_app(services: RuntimeServices) -> FastAPI:
             )
             while True:
                 stream, payload = await subscription.get()
+                if stream in INTERNAL_EVENT_STREAMS:
+                    continue
                 await websocket.send_json(
                     _event(stream, stream.split(".")[0], payload)
                 )

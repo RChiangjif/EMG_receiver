@@ -24,7 +24,7 @@ from emg_receiver.core.time_sync import (
     expand_packet_ticks,
 )
 from emg_receiver.core.waveform import WaveformService
-from emg_receiver.recording.session import SessionOverflow
+from emg_receiver.recording.session import SessionOverflow, SessionStateError
 from emg_receiver.runtime.event_bus import EventBus
 from .connection import ConnectionService
 from .time_sync_runtime import TimeSyncRuntime
@@ -252,9 +252,17 @@ class ReceiverService:
             if self.sessions is not None and self.sessions.state == "recording":
                 try:
                     self.sessions.record_batch(batch)
-                except SessionOverflow as error:
+                except (SessionOverflow, SessionStateError) as error:
                     self.status.last_error = str(error)
                     self._schedule_interrupt(str(error))
+            elif self.sessions is not None and self.sessions.state == "failed":
+                reason = (
+                    self.sessions.active.failure_reason
+                    if self.sessions.active is not None
+                    else "recording failed"
+                ) or "recording failed"
+                self.status.last_error = reason
+                self._schedule_interrupt(reason)
             self._publish_status()
 
     async def handle_disconnect(self, reason: str) -> None:
@@ -288,9 +296,24 @@ class ReceiverService:
 
     def _schedule_interrupt(self, reason: str) -> None:
         try:
-            asyncio.get_running_loop().create_task(self.handle_disconnect(reason))
+            asyncio.get_running_loop().create_task(self._interrupt_recording(reason))
         except RuntimeError:
             pass
+
+    async def _interrupt_recording(self, reason: str) -> None:
+        await self._cancel_recording_sync()
+        if (
+            self.sessions is not None
+            and self.sessions.state in {"recording", "failed"}
+            and self.time_sync.ready
+            and self.epoch_anchor is not None
+        ):
+            await self.sessions.interrupt(
+                reason,
+                clock_fit=self.time_sync.fit(),
+                epoch_anchor=self.epoch_anchor,
+                observations=tuple(self.time_sync.observations),
+            )
 
     def _publish_status(self) -> None:
         self.bus.publish("receiver.status", self.status.as_dict())

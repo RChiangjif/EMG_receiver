@@ -80,6 +80,7 @@ class SessionManager:
         self._raw_path: Path | None = None
         self._raw_file = None
         self._raw_writer = None
+        self._writer_error: Exception | None = None
 
     async def start(
         self,
@@ -116,6 +117,7 @@ class SessionManager:
         self.active = context
         self._participants = participant_tuple
         self._started_participants = []
+        self._writer_error = None
         self.state = "starting"
         try:
             (session_directory / "exg").mkdir()
@@ -206,6 +208,15 @@ class SessionManager:
             context.failure_reason = reason
         self.state = "stopping"
         await self._drain_writer()
+        if self._writer_error is not None:
+            writer_reason = f"EXG writer failed: {self._writer_error}"
+            self.add_warning("exg", writer_reason)
+            if final_state == "completed":
+                final_state = "interrupted"
+                reason = writer_reason
+            elif reason is None:
+                reason = writer_reason
+            context.failure_reason = reason
         for manifest, plugin in reversed(self._started_participants):
             try:
                 await plugin.on_session_stop(context)
@@ -230,18 +241,35 @@ class SessionManager:
             try:
                 if batch is None:
                     break
-                for sample_index in range(batch.sample_count):
-                    self._raw_writer.writerow(
-                        [int(batch.sensor_ticks[sample_index]), int(batch.counters[sample_index])]
-                        + [
-                            repr(float(batch.channels[channel, sample_index]))
-                            for channel in self.channel_indices
-                        ]
-                    )
+                if self._writer_error is None:
+                    try:
+                        for sample_index in range(batch.sample_count):
+                            self._raw_writer.writerow(
+                                [
+                                    int(batch.sensor_ticks[sample_index]),
+                                    int(batch.counters[sample_index]),
+                                ]
+                                + [
+                                    repr(float(batch.channels[channel, sample_index]))
+                                    for channel in self.channel_indices
+                                ]
+                            )
+                    except Exception as error:
+                        self._writer_error = error
+                        self.state = "failed"
+                        if self.active is not None:
+                            self.active.failure_reason = f"EXG writer failed: {error}"
             finally:
                 self._queue.task_done()
-        self._raw_file.flush()
-        self._raw_file.close()
+        try:
+            self._raw_file.flush()
+        except Exception as error:
+            self._writer_error = self._writer_error or error
+            self.state = "failed"
+            if self.active is not None:
+                self.active.failure_reason = f"EXG writer failed: {self._writer_error}"
+        finally:
+            self._raw_file.close()
 
     async def _drain_writer(self) -> None:
         if self._queue is None or self._writer_task is None:

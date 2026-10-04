@@ -4,7 +4,7 @@ from dataclasses import replace
 import importlib.util
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -30,10 +30,12 @@ class PluginManager:
         plugin_root: str | Path,
         bus: EventBus,
         settings: dict[str, dict[str, Any]] | None = None,
+        on_error: Callable[[str, str], None] | None = None,
     ) -> None:
         self.plugin_root = Path(plugin_root)
         self.bus = bus
         self.settings = settings or {}
+        self.on_error = on_error
         self._statuses: dict[str, PluginStatus] = {}
         self._instances: dict[str, Plugin] = {}
         self._modules: dict[str, ModuleType] = {}
@@ -95,7 +97,12 @@ class PluginManager:
             if not callable(factory):
                 raise TypeError("plugin.py must define create_plugin()")
             instance = factory()
-            context = PluginContext(plugin_id, self.bus, self.settings.get(plugin_id))
+            context = PluginContext(
+                plugin_id,
+                self.bus,
+                self.settings.get(plugin_id),
+                error_handler=lambda error: self._runtime_error(plugin_id, error),
+            )
             await instance.start(context)
         except Exception as error:
             self._set_state(plugin_id, "error", str(error))
@@ -153,6 +160,16 @@ class PluginManager:
         self._statuses[plugin_id] = replace(
             self._statuses[plugin_id], state=state, error=error
         )
+
+    def _runtime_error(self, plugin_id: str, error: Exception) -> None:
+        message = str(error) or error.__class__.__name__
+        self._set_state(plugin_id, "error", message)
+        self.bus.publish(
+            "plugin.error",
+            {"plugin_id": plugin_id, "message": message},
+        )
+        if self.on_error is not None:
+            self.on_error(plugin_id, message)
 
     def _require_mutable(self) -> None:
         if self._mutations_locked:

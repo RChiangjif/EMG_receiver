@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import asyncio
 from pathlib import Path
 
 from emg_receiver.plugins.manager import (
@@ -121,6 +122,39 @@ Path({str(marker)!r}).write_text("yes", encoding="utf-8")
 
             with self.assertRaisesRegex(RuntimeError, "recording"):
                 await manager.enable("camera")
+
+    async def test_runtime_plugin_error_updates_status_and_reports_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = '''import asyncio
+class ExamplePlugin:
+    async def start(self, context):
+        self.task = asyncio.create_task(self.fail(context))
+    async def fail(self, context):
+        await asyncio.sleep(0)
+        context.report_error(RuntimeError("inference crashed"))
+    async def stop(self):
+        await self.task
+    async def on_session_start(self, session): pass
+    async def on_session_stop(self, session): pass
+def create_plugin(): return ExamplePlugin()
+'''
+            write_plugin(root, "detector", source=source)
+            warnings = []
+            manager = PluginManager(
+                root,
+                EventBus(),
+                on_error=lambda plugin_id, message: warnings.append((plugin_id, message)),
+            )
+            manager.discover()
+
+            await manager.enable("detector")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+            self.assertEqual(manager.status("detector").state, "error")
+            self.assertIn("inference crashed", manager.status("detector").error)
+            self.assertEqual(warnings, [("detector", "inference crashed")])
 
 
 if __name__ == "__main__":

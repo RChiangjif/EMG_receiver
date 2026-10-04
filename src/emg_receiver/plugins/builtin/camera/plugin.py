@@ -107,11 +107,19 @@ class CameraPlugin:
 
     async def _capture_loop(self) -> None:
         assert self._capture is not None
-        while self._running and self._capture.isOpened():
-            ok, frame = await asyncio.to_thread(self._capture.read)
-            if not ok:
-                break
-            self.process_frame(frame)
+        try:
+            while self._running and self._capture.isOpened():
+                ok, frame = await asyncio.to_thread(self._capture.read)
+                if not ok:
+                    raise RuntimeError("camera frame capture failed")
+                self.process_frame(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self._context is not None:
+                self._context.report_error(error)
+        finally:
+            self._running = False
 
     def process_frame(
         self,

@@ -4,6 +4,8 @@ import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+
 warnings.filterwarnings(
     "ignore",
     message="Using `httpx` with `starlette.testclient` is deprecated.*",
@@ -12,6 +14,8 @@ warnings.filterwarnings(
 from fastapi.testclient import TestClient
 
 from emg_receiver.app import RuntimeServices, create_app
+from emg_receiver.config import ConfigStore
+from emg_receiver.core.models import ExgBatch
 from emg_receiver.core.time_sync import ClockFit
 from emg_receiver.recording.session import AcquisitionReadiness
 from emg_receiver.runtime.event_bus import EventBus
@@ -134,7 +138,9 @@ class ApiTests(unittest.TestCase):
             plugins=self.plugins,
             sessions=self.sessions,
             settings={"device_name": "EXG_34DA4082", "channels": [0]},
+            settings_store=ConfigStore(Path(self.temp.name) / "settings.yaml"),
         )
+        self.services = services
         self.client = TestClient(create_app(services))
 
     def tearDown(self):
@@ -195,6 +201,35 @@ class ApiTests(unittest.TestCase):
             event = websocket.receive_json()
             self.assertEqual(event["type"], "plugin.result.detector")
             self.assertEqual(event["payload"]["state"], "FIST")
+
+    def test_websocket_ignores_binary_internal_streams(self):
+        with self.client.websocket_connect(
+            "/api/v1/events",
+            headers={"origin": "http://testserver"},
+        ) as websocket:
+            websocket.receive_json()
+            self.bus.publish(
+                "exg.samples",
+                ExgBatch(
+                    sensor_ticks=np.array([1], dtype=np.uint64),
+                    counters=np.array([1], dtype=np.uint8),
+                    channels=np.zeros((4, 1)),
+                    received_perf_ns=1,
+                ),
+            )
+            self.bus.publish("camera.preview", b"jpeg")
+            self.bus.publish("plugin.result.detector", {"state": "OPEN"})
+
+            event = websocket.receive_json()
+
+            self.assertEqual(event["type"], "plugin.result.detector")
+
+    def test_invalid_settings_are_rejected_without_mutating_live_state(self):
+        response = self.client.patch("/api/v1/settings", json={"channels": [0, 0]})
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.services.settings["channels"], [0])
+        self.assertFalse((Path(self.temp.name) / "settings.yaml").exists())
 
     def test_preview_requires_running_camera(self):
         response = self.client.get("/api/v1/camera/stream.mjpeg")

@@ -73,9 +73,15 @@ class EmgHandStatePlugin:
         self._output_temp = None
 
     async def _run(self) -> None:
-        while True:
-            batch = await self._subscription.get()
-            self.process_batch(batch)
+        try:
+            while True:
+                batch = await self._subscription.get()
+                self.process_batch(batch)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self._context is not None:
+                self._context.report_error(error)
 
     def process_batch(self, batch) -> list[dict]:
         if self._classifier is None or self._context is None:
