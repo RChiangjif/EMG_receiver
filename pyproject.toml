@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emg-receiver"
+version = "0.1.0"
+description = "Localhost BLE EXG acquisition and modular detector dashboard"
+requires-python = ">=3.11"
+dependencies = [
+  "bleak>=1.1,<4",
+  "fastapi>=0.115,<1",
+  "numpy>=2.0,<3",
+  "PyYAML>=6,<7",
+  "scipy>=1.14,<2",
+  "uvicorn[standard]>=0.34,<1",
+]
+
+[project.optional-dependencies]
+camera = ["opencv-contrib-python>=4.11,<5"]
+models = ["mediapipe>=1.0,<2"]
+dev = ["httpx>=0.28,<1", "pytest>=8,<9", "pytest-asyncio>=0.25,<1"]
+
+[project.scripts]
+emg-receiver = "emg_receiver.cli:main"
+
+[tool.setuptools.package-data]
+emg_receiver = ["web/static/*", "plugins/builtin/*/manifest.yaml", "config/*.yaml"]
