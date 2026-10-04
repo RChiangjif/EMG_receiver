@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import csv
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import time
@@ -11,6 +14,14 @@ from typing import Any, Callable
 import numpy as np
 
 from emg_receiver.plugins.base import PluginContext
+
+
+def open_camera_capture(source, capture_factory, *, v4l2_backend):
+    capture = capture_factory(source, v4l2_backend)
+    if capture.isOpened():
+        return capture
+    capture.release()
+    return capture_factory(source)
 
 
 @dataclass(frozen=True)
@@ -42,28 +53,81 @@ class CameraPlugin:
         self._frames_writer = None
         self._frames_temp: Path | None = None
         self._video_writer = None
+        self._capture_times: deque[int] = deque(maxlen=120)
+        self._last_status_ns: int | None = None
+        self._mirror = False
+        self._requested: dict[str, Any] = {}
+        self._negotiated: dict[str, Any] = {}
+        self._min_fps = 20.0
+        self._recording_first_epoch_ns: int | None = None
+        self._recording_last_epoch_ns: int | None = None
+        self._recording_frame_count = 0
 
     async def start(self, context: PluginContext) -> None:
         if self._running:
             return
         self._context = context
-        if self._capture_factory is None:
-            import cv2
+        import cv2
 
+        if self._capture_factory is None:
             self._capture_factory = cv2.VideoCapture
         if self._jpeg_encoder is None:
             self._jpeg_encoder = self._default_jpeg_encoder
         if self._video_writer_factory is None:
             self._video_writer_factory = self._default_video_writer
         source = context.settings.get("source", 0)
+        self._mirror = bool(context.settings.get("mirror", False))
         if isinstance(source, str) and source.isdigit():
             source = int(source)
-        self._capture = self._capture_factory(source)
+        self._capture = open_camera_capture(
+            source,
+            self._capture_factory,
+            v4l2_backend=cv2.CAP_V4L2,
+        )
         if not self._capture.isOpened():
             self._capture.release()
             self._capture = None
             raise RuntimeError(f"cannot open camera source {source!r}")
+        fourcc = str(context.settings.get("fourcc", "MJPG"))
+        if len(fourcc) != 4:
+            self._capture.release()
+            self._capture = None
+            raise ValueError("camera fourcc must contain exactly four characters")
+        self._requested = {
+            "source": source,
+            "codec": fourcc,
+            "width": int(context.settings.get("width", 640)),
+            "height": int(context.settings.get("height", 480)),
+            "fps": float(context.settings.get("fps", 30)),
+            "buffer_size": int(context.settings.get("buffer_size", 2)),
+        }
+        self._min_fps = float(context.settings.get("min_fps", 20))
+        self._capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._requested["width"])
+        self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._requested["height"])
+        self._capture.set(cv2.CAP_PROP_FPS, self._requested["fps"])
+        self._capture.set(
+            cv2.CAP_PROP_BUFFERSIZE,
+            self._requested["buffer_size"],
+        )
+        negotiated_fourcc = int(self._capture.get(cv2.CAP_PROP_FOURCC))
+        self._negotiated = {
+            "codec": "".join(
+                chr((negotiated_fourcc >> (8 * index)) & 0xFF)
+                for index in range(4)
+            ).rstrip("\x00"),
+            "width": int(self._capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            "height": int(self._capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            "fps": float(self._capture.get(cv2.CAP_PROP_FPS)),
+        }
+        ok, first_frame = await asyncio.to_thread(self._capture.read)
+        if not ok:
+            self._capture.release()
+            self._capture = None
+            raise RuntimeError(f"camera source {source!r} did not return a first frame")
+        first_frame = self._prepare_frame(first_frame)
         self._running = True
+        self.process_frame(first_frame)
         self._task = asyncio.create_task(self._capture_loop())
 
     async def stop(self) -> None:
@@ -84,7 +148,12 @@ class CameraPlugin:
         self._frames_temp = directory / "frames.csv.tmp"
         self._frames_file = self._frames_temp.open("w", newline="", encoding="utf-8")
         self._frames_writer = csv.writer(self._frames_file)
-        self._frames_writer.writerow(["frame_id", "capture_perf_ns", "capture_epoch_ns"])
+        self._frames_writer.writerow(
+            ["frame_id", "capture_perf_ns", "capture_epoch_ns", "timestamp_iso"]
+        )
+        self._recording_first_epoch_ns = None
+        self._recording_last_epoch_ns = None
+        self._recording_frame_count = 0
 
     async def on_session_stop(self, _session) -> None:
         directory = self._recording_directory
@@ -100,6 +169,16 @@ class CameraPlugin:
             self._frames_file.close()
         if self._frames_temp is not None:
             os.replace(self._frames_temp, directory / "frames.csv")
+        metadata = {
+            "requested": self._requested,
+            "negotiated": self._negotiated,
+            "first_frame_epoch_ns": self._recording_first_epoch_ns,
+            "last_frame_epoch_ns": self._recording_last_epoch_ns,
+            "frame_count": self._recording_frame_count,
+        }
+        (directory / "timing.json").write_text(
+            json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+        )
         self._recording_directory = None
         self._frames_file = None
         self._frames_writer = None
@@ -112,7 +191,7 @@ class CameraPlugin:
                 ok, frame = await asyncio.to_thread(self._capture.read)
                 if not ok:
                     raise RuntimeError("camera frame capture failed")
-                self.process_frame(frame)
+                self.process_frame(self._prepare_frame(frame))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -139,16 +218,58 @@ class CameraPlugin:
             frame,
         )
         self._frame_id += 1
+        self._capture_times.append(capture_perf_ns)
         self._context.publish("camera.frames", camera_frame)
         assert self._jpeg_encoder is not None
         self._context.publish("camera.preview", self._jpeg_encoder(frame))
+        if (
+            self._last_status_ns is None
+            or capture_perf_ns - self._last_status_ns >= 250_000_000
+        ):
+            elapsed_ns = self._capture_times[-1] - self._capture_times[0]
+            measured_fps = (
+                (len(self._capture_times) - 1) * 1_000_000_000 / elapsed_ns
+                if len(self._capture_times) >= 2 and elapsed_ns > 0
+                else 0.0
+            )
+            height, width = frame.shape[:2]
+            self._context.publish(
+                "camera.status",
+                {
+                    "frame_id": camera_frame.frame_id,
+                    "fps": measured_fps,
+                    "width": width,
+                    "height": height,
+                    "low_fps": measured_fps > 0 and measured_fps < self._min_fps,
+                    "requested": self._requested,
+                    "negotiated": self._negotiated,
+                },
+            )
+            self._last_status_ns = capture_perf_ns
         if self._recording_directory is not None:
             self._ensure_video_writer(frame)
             self._video_writer.write(frame)
             self._frames_writer.writerow(
-                [camera_frame.frame_id, capture_perf_ns, capture_epoch_ns]
+                [
+                    camera_frame.frame_id,
+                    capture_perf_ns,
+                    capture_epoch_ns,
+                    datetime.fromtimestamp(
+                        capture_epoch_ns / 1_000_000_000, tz=timezone.utc
+                    ).isoformat(),
+                ]
             )
+            self._recording_first_epoch_ns = (
+                capture_epoch_ns
+                if self._recording_first_epoch_ns is None
+                else self._recording_first_epoch_ns
+            )
+            self._recording_last_epoch_ns = capture_epoch_ns
+            self._recording_frame_count += 1
         return camera_frame
+
+    def _prepare_frame(self, frame: np.ndarray) -> np.ndarray:
+        return frame[:, ::-1].copy() if self._mirror else frame
 
     def _ensure_video_writer(self, frame: np.ndarray) -> None:
         if self._video_writer is not None:
@@ -156,7 +277,10 @@ class CameraPlugin:
         assert self._recording_directory is not None
         assert self._video_writer_factory is not None
         height, width = frame.shape[:2]
-        fps = float(self._context.settings.get("fps", 30)) if self._context else 30.0
+        negotiated_fps = float(self._negotiated.get("fps", 0))
+        fps = negotiated_fps if negotiated_fps > 0 else (
+            float(self._context.settings.get("fps", 30)) if self._context else 30.0
+        )
         writer = self._video_writer_factory(
             self._recording_directory / "video.mp4",
             width,

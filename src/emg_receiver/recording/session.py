@@ -64,8 +64,7 @@ class SessionManager:
         channel_indices: tuple[int, ...] = (0,),
         writer_queue_capacity: int = 256,
     ) -> None:
-        if not channel_indices or any(index not in range(4) for index in channel_indices):
-            raise ValueError("recording channels must contain values from 0 to 3")
+        self._validate_channel_indices(channel_indices)
         if writer_queue_capacity <= 0:
             raise ValueError("writer queue capacity must be positive")
         self.sessions_root = Path(sessions_root)
@@ -81,6 +80,12 @@ class SessionManager:
         self._raw_file = None
         self._raw_writer = None
         self._writer_error: Exception | None = None
+
+    def set_channel_indices(self, channel_indices: tuple[int, ...]) -> None:
+        if self.state != "idle":
+            raise SessionStateError("recording channels are locked while recording")
+        self._validate_channel_indices(channel_indices)
+        self.channel_indices = tuple(channel_indices)
 
     async def start(
         self,
@@ -394,3 +399,11 @@ class SessionManager:
             json.dump(payload, output, ensure_ascii=False, indent=2)
             output.write("\n")
         os.replace(temporary_path, path)
+
+    @staticmethod
+    def _validate_channel_indices(channel_indices: tuple[int, ...]) -> None:
+        if (
+            len(set(channel_indices)) != len(channel_indices)
+            or any(type(index) is not int or index not in range(4) for index in channel_indices)
+        ):
+            raise ValueError("recording channels must be unique values from 0 to 3")

@@ -76,6 +76,7 @@ class ReceiverService:
         self._stop_event = asyncio.Event()
         self._runner: asyncio.Task[None] | None = None
         self._recording_sync_task: asyncio.Task[None] | None = None
+        self._warmup_sync_task: asyncio.Task[None] | None = None
         self._next_burst_id = 1
 
     async def start(self) -> None:
@@ -97,7 +98,9 @@ class ReceiverService:
         )
 
     async def stop(self) -> None:
+        await self._cancel_warmup_sync()
         await self._cancel_recording_sync()
+        await self.interrupt_recording("Receiver stopped")
         self._stop_event.set()
         await self.connection.disconnect()
         if self._runner is not None:
@@ -124,6 +127,7 @@ class ReceiverService:
         return await self.connection.scan()
 
     async def start_recording_sync(self) -> None:
+        await self._cancel_warmup_sync()
         if self._recording_sync_task is not None and not self._recording_sync_task.done():
             return
         if self.connection.client is None or not self.time_sync.ready:
@@ -173,12 +177,24 @@ class ReceiverService:
             pass
         self._recording_sync_task = None
 
+    async def _cancel_warmup_sync(self) -> None:
+        if self._warmup_sync_task is None:
+            return
+        self._warmup_sync_task.cancel()
+        try:
+            await self._warmup_sync_task
+        except asyncio.CancelledError:
+            pass
+        self._warmup_sync_task = None
+
     async def _prepare_connection(self, client) -> None:
+        await self._cancel_warmup_sync()
         self.parser.reset()
         self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
         self.time_sync.reset(self.tick_unwrapper)
         self._last_counter = None
         self._last_tick = None
+        self.waveform.reset()
         self.status = ReceiverStatus(state="synchronizing")
         device = self.connection.device
         self.status.device_id = str(getattr(device, "address", "")) or None
@@ -202,6 +218,37 @@ class ReceiverService:
         if not self.time_sync.ready:
             self.status.last_error = "Initial clock synchronization failed"
         self._publish_status()
+        if self.time_sync.ready and not self.waveform.ready:
+            self._warmup_sync_task = asyncio.create_task(
+                self._warmup_sync_loop(client)
+            )
+
+    async def _warmup_sync_loop(self, client) -> None:
+        try:
+            while (
+                self.connection.client is client
+                and self.time_sync.ready
+                and not self.waveform.ready
+            ):
+                await asyncio.sleep(self.time_sync.config.background_interval_s)
+                if (
+                    self.connection.client is not client
+                    or not self.time_sync.ready
+                    or self.waveform.ready
+                ):
+                    break
+                burst_id = self._next_burst_id
+                self._next_burst_id += 1
+                await self.time_sync.run_burst(
+                    client,
+                    count=self.time_sync.config.background_exchanges,
+                    burst_id=burst_id,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.status.last_error = f"Warm-up clock sync: {error}"
+            self._publish_status()
 
     async def _write_datetime(self, client) -> None:
         command = build_datetime_command(datetime.now())
@@ -242,7 +289,10 @@ class ReceiverService:
                     channels=decoded.channels,
                     received_perf_ns=message.received_perf_ns,
                 )
-            except (ValueError, AmbiguousTickGap) as error:
+            except AmbiguousTickGap as error:
+                self._invalidate_clock(str(error))
+                continue
+            except ValueError as error:
                 self.status.last_error = str(error)
                 self._publish_status()
                 continue
@@ -268,24 +318,14 @@ class ReceiverService:
             self._publish_status()
 
     async def handle_disconnect(self, reason: str) -> None:
+        await self._cancel_warmup_sync()
         await self._cancel_recording_sync()
         self.status.state = "disconnected"
         self.status.clock_ready = False
         self.status.protocol_ready = False
         self.status.last_error = reason
         self._publish_status()
-        if (
-            self.sessions is not None
-            and self.sessions.state in {"recording", "failed"}
-            and self.time_sync.ready
-            and self.epoch_anchor is not None
-        ):
-            await self.sessions.interrupt(
-                reason,
-                clock_fit=self.time_sync.fit(),
-                epoch_anchor=self.epoch_anchor,
-                observations=tuple(self.time_sync.observations),
-            )
+        await self._interrupt_recording(reason)
 
     async def handle_retrying(self) -> None:
         self.status.state = "connecting"
@@ -308,17 +348,41 @@ class ReceiverService:
         except RuntimeError:
             pass
 
+    def _invalidate_clock(self, reason: str) -> None:
+        self.status.state = "sync_error"
+        self.status.protocol_ready = False
+        self.status.clock_ready = False
+        self.status.last_error = reason
+        self.time_sync.ready = False
+        self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
+        self.time_sync.tick_unwrapper = self.tick_unwrapper
+        self._last_counter = None
+        self._last_tick = None
+        self._publish_status()
+        self._schedule_interrupt(reason)
+        try:
+            asyncio.get_running_loop().create_task(self.connection.disconnect())
+        except RuntimeError:
+            pass
+
     async def _interrupt_recording(self, reason: str) -> None:
+        await self.interrupt_recording(reason)
+
+    async def interrupt_recording(self, reason: str) -> None:
+        """Finalize an active recording without requiring a final BLE exchange."""
         await self._cancel_recording_sync()
         if (
             self.sessions is not None
             and self.sessions.state in {"recording", "failed"}
-            and self.time_sync.ready
             and self.epoch_anchor is not None
         ):
+            try:
+                clock_fit = self.time_sync.fit()
+            except ValueError:
+                return
             await self.sessions.interrupt(
                 reason,
-                clock_fit=self.time_sync.fit(),
+                clock_fit=clock_fit,
                 epoch_anchor=self.epoch_anchor,
                 observations=tuple(self.time_sync.observations),
             )

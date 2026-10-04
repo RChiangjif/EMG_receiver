@@ -25,6 +25,7 @@ class TimeSyncRuntime:
         self.ready = False
         self._next_sync_id = 0
         self._pending: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
+        self._burst_lock = asyncio.Lock()
 
     def reset(self, tick_unwrapper: TickUnwrapper | None = None) -> None:
         for loop, future in self._pending.values():
@@ -72,13 +73,14 @@ class TimeSyncRuntime:
 
     async def run_burst(self, client, *, count: int, burst_id: int) -> list[SyncObservation]:
         completed = []
-        for index in range(count):
-            try:
-                completed.append(await self.exchange(client, burst_id))
-            except (asyncio.TimeoutError, AmbiguousTickGap, OSError):
-                pass
-            if index + 1 < count:
-                await asyncio.sleep(self.config.exchange_interval_ms / 1000)
+        async with self._burst_lock:
+            for index in range(count):
+                try:
+                    completed.append(await self.exchange(client, burst_id))
+                except (asyncio.TimeoutError, AmbiguousTickGap, OSError):
+                    pass
+                if index + 1 < count:
+                    await asyncio.sleep(self.config.exchange_interval_ms / 1000)
         self.observations.extend(completed)
         try:
             fitted = self.fit()

@@ -221,6 +221,73 @@ class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_sync_continues_during_waveform_warmup(self):
+        receiver = ReceiverService(
+            bus=EventBus(),
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+        )
+
+        class Client:
+            async def write_gatt_char(self, _uuid, payload, response=False):
+                sync_id = struct.unpack_from("<H", payload, 4)[0]
+                now = time.perf_counter_ns()
+                receiver.time_sync.handle_response(
+                    SyncResponse(sync_id, 10_000 + sync_id * 32, 10_000 + sync_id * 32, now)
+                )
+
+        client = Client()
+        receiver.connection.client = client
+        await receiver._establish_sync(client)
+        initial_count = len(receiver.time_sync.observations)
+        await asyncio.sleep(0.025)
+
+        self.assertGreater(len(receiver.time_sync.observations), initial_count)
+        receiver.waveform.received_samples = receiver.waveform.capacity
+        await receiver._cancel_warmup_sync()
+
+    async def test_ambiguous_tick_invalidates_readiness_and_interrupts_recording(self):
+        class Sessions:
+            state = "recording"
+
+            def __init__(self):
+                self.reason = None
+
+            async def interrupt(self, reason, **kwargs):
+                self.reason = reason
+                self.kwargs = kwargs
+                self.state = "idle"
+
+            def record_batch(self, _batch):
+                pass
+
+        sessions = Sessions()
+        receiver = ReceiverService(
+            bus=EventBus(),
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+            sessions=sessions,
+        )
+        receiver.time_sync.observations.append(
+            SyncObservation(1, 1_000_000, 10_000, 10_000, 1_020_000, 0)
+        )
+        receiver.time_sync.ready = True
+        receiver.epoch_anchor = (2_000_000_000, 1_010_000)
+        receiver.status.clock_ready = True
+        receiver.handle_notification(None, ts01_frame())
+
+        receiver.handle_notification(
+            None,
+            ts01_frame(first_tick=1_000_000, last_tick=1_001_572, first_counter=14),
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        self.assertFalse(receiver.status.protocol_ready)
+        self.assertFalse(receiver.status.clock_ready)
+        self.assertFalse(receiver.time_sync.ready)
+        self.assertIsNotNone(sessions.reason)
+
     async def test_retrying_state_is_connecting_and_keeps_last_error(self):
         receiver = ReceiverService(
             bus=EventBus(),

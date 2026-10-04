@@ -67,8 +67,10 @@ def decode_data_frame(frame: bytes, gain: int = 24) -> DecodedPacket:
         raise ValueError("gain must be positive")
     if not valid_data_frame(frame):
         raise ValueError("invalid TS01 frame")
-    first_tick = int.from_bytes(frame[6:10], "little") & 0xFFFFFF
-    last_tick = int.from_bytes(frame[10:14], "little") & 0xFFFFFF
+    first_tick = int.from_bytes(frame[6:10], "little")
+    last_tick = int.from_bytes(frame[10:14], "little")
+    if first_tick >= 1 << 24 or last_tick >= 1 << 24:
+        raise ValueError("packet sensor ticks must be 24-bit unsigned integers")
     channels = np.empty((4, 13), dtype=np.float64)
     reference_counters = None
     for channel_index in range(4):

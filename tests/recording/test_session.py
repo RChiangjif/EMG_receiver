@@ -69,6 +69,46 @@ READY = AcquisitionReadiness(protocol=True, clock=True, waveform=True)
 
 
 class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_channel_selection_controls_csv_columns_and_can_be_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory, channel_indices=(0,))
+            manager.set_channel_indices((1, 3))
+            session = await manager.start(READY)
+            manager.record_batch(batch())
+            await manager.stop(
+                clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
+            )
+            with (session.directory / "exg/samples.csv").open(newline="") as source:
+                rows = list(csv.reader(source))
+            self.assertEqual(
+                rows[0],
+                ["timestamp_ns", "sensor_tick", "counter", "CH2", "CH4"],
+            )
+
+            manager.set_channel_indices(())
+            empty_session = await manager.start(READY)
+            manager.record_batch(batch())
+            await manager.stop(
+                clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
+            )
+            with (empty_session.directory / "exg/samples.csv").open(
+                newline=""
+            ) as source:
+                header = next(csv.reader(source))
+            self.assertEqual(header, ["timestamp_ns", "sensor_tick", "counter"])
+
+    async def test_channel_selection_is_locked_during_recording(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory)
+            await manager.start(READY)
+
+            with self.assertRaisesRegex(SessionStateError, "recording"):
+                manager.set_channel_indices((1,))
+
+            await manager.stop(
+                clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
+            )
+
     async def test_start_requires_protocol_clock_and_waveform_readiness(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = SessionManager(directory)

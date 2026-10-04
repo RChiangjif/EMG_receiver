@@ -4,6 +4,7 @@ version: 1.0.0
 dependencies: []
 consumes: [exg.samples]
 produces: [plugin.result.emg_hand_state]
+frontend_module: frontend.js
 supports_recording: true
 settings_schema:
   model:

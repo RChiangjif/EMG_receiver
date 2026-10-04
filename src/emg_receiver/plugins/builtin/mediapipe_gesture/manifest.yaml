@@ -3,7 +3,8 @@ name: MediaPipe Gesture
 version: 1.0.0
 dependencies: [camera]
 consumes: [camera.frames]
-produces: [plugin.result.mediapipe_gesture, camera.preview]
+produces: [plugin.result.mediapipe_gesture, mediapipe.status]
+frontend_module: frontend.js
 supports_recording: true
 settings_schema:
   model:
@@ -14,4 +15,4 @@ settings_schema:
     default: 1
   confidence:
     type: number
-    default: 0.6
+    default: 0.5

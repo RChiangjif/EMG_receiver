@@ -20,13 +20,17 @@ def default_settings(
         "plugin_settings": {
             "camera": {
                 "source": profile.camera_source,
+                "fourcc": "MJPG",
                 "width": 640,
                 "height": 480,
                 "fps": 30,
+                "min_fps": 20,
+                "buffer_size": 2,
+                "mirror": False,
             },
             "mediapipe_gesture": {
                 "max_hands": 1,
-                "confidence": 0.6,
+                "confidence": 0.5,
             },
             "emg_hand_state": {},
         },
@@ -78,10 +82,9 @@ def validate_settings(settings: dict[str, Any]) -> None:
         channels = settings["channels"]
         if (
             not isinstance(channels, list)
-            or not channels
             or len(set(channels)) != len(channels)
             or any(type(index) is not int or index not in range(4) for index in channels)
         ):
-            raise ValueError("channels must be a unique non-empty list containing 0..3")
+            raise ValueError("channels must be a unique list containing values from 0..3")
     if "plugin_settings" in settings and not isinstance(settings["plugin_settings"], dict):
         raise ValueError("plugin_settings must be a mapping")

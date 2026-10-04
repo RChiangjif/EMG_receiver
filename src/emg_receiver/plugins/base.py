@@ -42,8 +42,12 @@ class PluginManifest:
         if not isinstance(settings_schema, dict):
             raise ValueError("plugin manifest settings_schema must be a mapping")
         frontend_module = values.get("frontend_module")
-        if frontend_module is not None and not isinstance(frontend_module, str):
-            raise ValueError("plugin manifest frontend_module must be a string")
+        if frontend_module is not None:
+            if not isinstance(frontend_module, str) or not frontend_module.strip():
+                raise ValueError(
+                    "plugin manifest frontend_module must be a non-empty string"
+                )
+            frontend_module = frontend_module.strip()
         return cls(
             id=plugin_id,
             name=values["name"].strip(),

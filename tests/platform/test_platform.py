@@ -33,6 +33,14 @@ class PlatformTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_all_channels_may_be_disabled(self):
+        settings = default_settings(detect_platform(), Path("sessions"))
+        settings["channels"] = []
+
+        from emg_receiver.config import validate_settings
+
+        validate_settings(settings)
+
     def test_default_config_uses_advertised_name_and_platform_camera_source(self):
         profile = PlatformProfile("wsl2", "/dev/video0", True, False)
 

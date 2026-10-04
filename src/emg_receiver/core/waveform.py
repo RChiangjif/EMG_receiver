@@ -22,23 +22,35 @@ class WaveformService:
     ) -> None:
         if sample_rate <= 0 or window_seconds <= 0:
             raise ValueError("sample rate and window must be positive")
-        if not channel_indices or any(index not in range(4) for index in channel_indices):
-            raise ValueError("channel indices must contain values from 0 to 3")
+        self._validate_channel_indices(channel_indices)
         self.sample_rate = sample_rate
         self.window_seconds = window_seconds
         self.capacity = sample_rate * window_seconds
         self.channel_indices = channel_indices
         self.apply_filter = apply_filter
         self.received_samples = 0
-        self._buffers = {
-            index: deque(maxlen=self.capacity) for index in channel_indices
-        }
+        self._buffers = {index: deque(maxlen=self.capacity) for index in range(4)}
         self._markers: list[tuple[str, int]] = []
         self._lock = Lock()
 
     @property
     def ready(self) -> bool:
         return self.received_samples >= self.capacity
+
+    def reset(self) -> None:
+        with self._lock:
+            for values in self._buffers.values():
+                values.clear()
+            self.received_samples = 0
+            self._markers.clear()
+
+    def set_channel_indices(self, channel_indices: tuple[int, ...]) -> None:
+        self._validate_channel_indices(channel_indices)
+        with self._lock:
+            changed = set(self.channel_indices) ^ set(channel_indices)
+            for index in changed:
+                self._buffers[index].clear()
+            self.channel_indices = tuple(channel_indices)
 
     def append(self, batch: ExgBatch) -> None:
         with self._lock:
@@ -66,16 +78,21 @@ class WaveformService:
             }
             received = self.received_samples
             markers = tuple(self._markers)
-        count = max((len(values) for values in arrays.values()), default=0)
+            enabled = self.channel_indices
+        count = min(received, self.capacity)
         if count == 0:
             return {
                 "ready": False,
                 "received_samples": received,
                 "time_s": [],
-                "channels": {f"CH{index + 1}": [] for index in self.channel_indices},
+                "channels": {f"CH{index + 1}": [] for index in range(4)},
                 "markers": [],
             }
-        processed = {index: self._display_values(values) for index, values in arrays.items()}
+        processed = {
+            index: self._display_values(values)
+            for index, values in arrays.items()
+            if index in enabled
+        }
         if count > max_points:
             positions = np.linspace(0, count - 1, max_points, dtype=int)
         else:
@@ -88,8 +105,10 @@ class WaveformService:
             "received_samples": received,
             "time_s": full_time[positions].tolist(),
             "channels": {
-                f"CH{index + 1}": values[positions].tolist()
-                for index, values in processed.items()
+                f"CH{index + 1}": self._downsample_channel(
+                    processed.get(index), max_points
+                )
+                for index in range(4)
             },
             "markers": [
                 {
@@ -110,3 +129,20 @@ class WaveformService:
         coefficients = butter(4, [0.5 / nyquist, 40.0 / nyquist], btype="band")
         filtered = filtfilt(*coefficients, values)
         return filtered - np.mean(filtered)
+
+    @staticmethod
+    def _downsample_channel(values: np.ndarray | None, max_points: int) -> list[float]:
+        if values is None or len(values) == 0:
+            return []
+        if len(values) > max_points:
+            positions = np.linspace(0, len(values) - 1, max_points, dtype=int)
+            values = values[positions]
+        return values.tolist()
+
+    @staticmethod
+    def _validate_channel_indices(channel_indices: tuple[int, ...]) -> None:
+        if (
+            len(set(channel_indices)) != len(channel_indices)
+            or any(type(index) is not int or index not in range(4) for index in channel_indices)
+        ):
+            raise ValueError("channel indices must be unique values from 0 to 3")

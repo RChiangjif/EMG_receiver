@@ -28,6 +28,7 @@ emg-receiver = "emg_receiver.cli:main"
 emg_receiver = [
   "web/static/*",
   "plugins/builtin/*/manifest.yaml",
+  "plugins/builtin/*/*.js",
   "plugins/builtin/*/assets/*",
   "config/*.yaml",
 ]

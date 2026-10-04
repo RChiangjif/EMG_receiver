@@ -18,7 +18,8 @@ from emg_receiver.app import RuntimeServices, _supervise_plugin, create_app
 from emg_receiver.config import ConfigStore
 from emg_receiver.core.models import ExgBatch
 from emg_receiver.core.time_sync import ClockFit
-from emg_receiver.recording.session import AcquisitionReadiness
+from emg_receiver.plugins.manager import PluginManager
+from emg_receiver.recording.session import AcquisitionReadiness, SessionManager
 from emg_receiver.runtime.event_bus import EventBus
 from emg_receiver.services.connection import DeviceInfo
 
@@ -36,6 +37,7 @@ class FakeReceiver:
             fit=lambda: ClockFit(10_000, 1_000, 5_000_000, 8),
         )
         self.connected_target = None
+        self.interruptions = []
 
     def readiness(self):
         return AcquisitionReadiness(True, True, True)
@@ -54,6 +56,9 @@ class FakeReceiver:
 
     async def stop_recording_sync(self):
         self.recording_sync = False
+
+    async def interrupt_recording(self, reason):
+        self.interruptions.append(reason)
 
 
 class FakePlugins:
@@ -97,6 +102,10 @@ class FakeSessions:
         self.sessions_root = Path(root)
         self.state = "idle"
         self.active = None
+        self.channel_indices = None
+
+    def set_channel_indices(self, channel_indices):
+        self.channel_indices = tuple(channel_indices)
 
     async def start(self, _readiness, **_kwargs):
         self.state = "recording"
@@ -118,6 +127,10 @@ class FakeWaveform:
 
     def __init__(self):
         self.markers = []
+        self.channel_indices = (0,)
+
+    def set_channel_indices(self, channel_indices):
+        self.channel_indices = tuple(channel_indices)
 
     def add_marker(self, kind):
         self.markers.append(kind)
@@ -130,6 +143,53 @@ class FakeWaveform:
             "channels": {"CH1": [0.0, 0.1]},
             "markers": [],
         }
+
+
+def write_web_plugin(
+    root: Path,
+    plugin_id: str,
+    *,
+    frontend_module: str | None = None,
+) -> Path:
+    directory = root / plugin_id
+    directory.mkdir()
+    frontend_line = (
+        f"frontend_module: {frontend_module}\n"
+        if frontend_module is not None
+        else ""
+    )
+    (directory / "manifest.yaml").write_text(
+        f"""id: {plugin_id}
+name: {plugin_id.title()}
+version: 1.0.0
+dependencies: []
+consumes: []
+produces: []
+supports_recording: false
+settings_schema: {{}}
+{frontend_line}""",
+        encoding="utf-8",
+    )
+    (directory / "plugin.py").write_text(
+        "def create_plugin():\n    raise RuntimeError('not loaded by route')\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def frontend_test_client(plugin_root: Path) -> TestClient:
+    plugins = PluginManager(plugin_root, EventBus())
+    plugins.discover()
+    services = RuntimeServices(
+        bus=plugins.bus,
+        receiver=FakeReceiver(),
+        waveform=FakeWaveform(),
+        plugins=plugins,
+        sessions=FakeSessions(plugin_root / "sessions"),
+        settings={},
+        auto_plugins=(),
+    )
+    return TestClient(create_app(services))
 
 
 class ApiTests(unittest.TestCase):
@@ -183,6 +243,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(stopped.status_code, 200)
         self.assertFalse(self.plugins.locked)
         self.assertEqual(self.services.waveform.markers, ["start", "stop"])
+
+    def test_final_sync_failure_still_finalizes_recording_with_existing_fit(self):
+        async def failed_final_sync():
+            raise OSError("BLE disconnected during final sync")
+
+        self.receiver.stop_recording_sync = failed_final_sync
+        started = self.client.post("/api/v1/sessions", json={})
+
+        stopped = self.client.post(
+            f"/api/v1/sessions/{started.json()['id']}/stop",
+            json={},
+        )
+
+        self.assertEqual(stopped.status_code, 200)
+        self.assertEqual(stopped.json()["state"], "completed")
+        self.assertEqual(self.sessions.state, "idle")
+        self.assertFalse(self.plugins.locked)
 
     def test_foreign_host_and_origin_cannot_control_hardware(self):
         foreign_host = self.client.post(
@@ -240,9 +317,64 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.services.settings["channels"], [0])
         self.assertFalse((Path(self.temp.name) / "settings.yaml").exists())
 
+    def test_channel_settings_apply_live_to_waveform_and_recording(self):
+        response = self.client.patch("/api/v1/settings", json={"channels": [1, 3]})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.services.settings["channels"], [1, 3])
+        self.assertEqual(self.services.waveform.channel_indices, (1, 3))
+        self.assertEqual(self.sessions.channel_indices, (1, 3))
+
+        disabled = self.client.patch("/api/v1/settings", json={"channels": []})
+        self.assertEqual(disabled.status_code, 200)
+        self.assertEqual(self.services.waveform.channel_indices, ())
+        self.assertEqual(self.sessions.channel_indices, ())
+
     def test_preview_requires_running_camera(self):
         response = self.client.get("/api/v1/camera/stream.mjpeg")
         self.assertEqual(response.status_code, 409)
+
+
+class PluginFrontendApiTests(unittest.TestCase):
+    def test_frontend_route_serves_only_the_declared_javascript(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin_directory = write_web_plugin(
+                root,
+                "visual",
+                frontend_module="frontend.js",
+            )
+            source = "export function createVisualization() {}\n"
+            (plugin_directory / "frontend.js").write_text(source, encoding="utf-8")
+            with frontend_test_client(root) as client:
+                response = client.get("/api/v1/plugins/visual/frontend.js")
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.text, source)
+            self.assertTrue(
+                response.headers["content-type"].startswith("text/javascript")
+            )
+            self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_frontend_route_hides_unknown_missing_and_unsafe_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_web_plugin(root, "headless")
+            write_web_plugin(root, "missing", frontend_module="frontend.js")
+            outside = root / "outside.js"
+            outside.write_text("secret frontend\n", encoding="utf-8")
+            write_web_plugin(root, "unsafe", frontend_module="../outside.js")
+            with frontend_test_client(root) as client:
+                responses = [
+                    client.get("/api/v1/plugins/unknown/frontend.js"),
+                    client.get("/api/v1/plugins/headless/frontend.js"),
+                    client.get("/api/v1/plugins/missing/frontend.js"),
+                    client.get("/api/v1/plugins/unsafe/frontend.js"),
+                ]
+
+            for response in responses:
+                self.assertEqual(response.status_code, 404)
+                self.assertNotIn(str(outside), response.text)
 
 
 class PluginSupervisorTests(unittest.IsolatedAsyncioTestCase):
@@ -281,6 +413,76 @@ class PluginSupervisorTests(unittest.IsolatedAsyncioTestCase):
             plugins.actions,
             [("enable", "camera"), ("disable", "camera"), ("enable", "camera")],
         )
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_shutdown_interrupts_active_session_before_plugins_are_disabled(self):
+        events = []
+
+        class OrderedReceiver(FakeReceiver):
+            async def interrupt_recording(self, reason):
+                events.append(("interrupt", reason))
+
+        class OrderedPlugins(FakePlugins):
+            async def disable(self, plugin_id):
+                events.append(("disable", plugin_id))
+                await super().disable(plugin_id)
+
+        with tempfile.TemporaryDirectory() as directory:
+            receiver = OrderedReceiver()
+            plugins = OrderedPlugins()
+            plugins.states["camera"] = "running"
+            services = RuntimeServices(
+                bus=EventBus(),
+                receiver=receiver,
+                waveform=FakeWaveform(),
+                plugins=plugins,
+                sessions=FakeSessions(directory),
+                settings={},
+                auto_plugins=(),
+            )
+            with TestClient(create_app(services)) as client:
+                started = client.post("/api/v1/sessions", json={})
+                self.assertEqual(started.status_code, 201)
+
+        self.assertEqual(events[0], ("interrupt", "Application shutdown"))
+        self.assertEqual(events[1], ("disable", "camera"))
+
+    def test_shutdown_finalizes_real_session_files_without_tmp_leftovers(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            sessions = SessionManager(directory)
+
+            class FinalizingReceiver(FakeReceiver):
+                async def interrupt_recording(self, reason):
+                    await sessions.interrupt(
+                        reason,
+                        clock_fit=self.time_sync.fit(),
+                        epoch_anchor=self.epoch_anchor,
+                        observations=self.time_sync.observations,
+                    )
+
+            services = RuntimeServices(
+                bus=EventBus(),
+                receiver=FinalizingReceiver(),
+                waveform=FakeWaveform(),
+                plugins=FakePlugins(),
+                sessions=sessions,
+                settings={},
+                auto_plugins=(),
+            )
+            with TestClient(create_app(services)) as client:
+                response = client.post("/api/v1/sessions", json={})
+                self.assertEqual(response.status_code, 201)
+                session_id = response.json()["id"]
+
+            session_dir = Path(directory) / session_id
+            manifest = json.loads((session_dir / "session.json").read_text())
+            self.assertEqual(manifest["state"], "interrupted")
+            self.assertEqual(manifest["failure_reason"], "Application shutdown")
+            self.assertTrue((session_dir / "exg/samples.csv").exists())
+            self.assertEqual(list(session_dir.rglob("*.tmp")), [])
 
 
 if __name__ == "__main__":

@@ -123,6 +123,11 @@ def create_app(services: RuntimeServices) -> FastAPI:
                 task.cancel()
             if plugin_tasks:
                 await asyncio.gather(*plugin_tasks, return_exceptions=True)
+            if services.sessions.state in {"recording", "failed"}:
+                try:
+                    await services.receiver.interrupt_recording("Application shutdown")
+                except Exception as error:
+                    LOGGER.exception("Could not finalize active session during shutdown: %s", error)
             services.plugins.set_mutations_locked(False)
             for status in reversed(services.plugins.statuses()):
                 if status.state in {"running", "error"}:
@@ -166,6 +171,20 @@ def create_app(services: RuntimeServices) -> FastAPI:
     async def plugins():
         return [status.as_dict() for status in services.plugins.statuses()]
 
+    @app.get("/api/v1/plugins/{plugin_id}/frontend.js")
+    async def plugin_frontend(plugin_id: str):
+        try:
+            path = services.plugins.frontend_path(plugin_id)
+        except (KeyError, ValueError, FileNotFoundError) as error:
+            raise HTTPException(status_code=404, detail="plugin frontend unavailable") from error
+        if path is None:
+            raise HTTPException(status_code=404, detail="plugin frontend unavailable")
+        return FileResponse(
+            path,
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.put("/api/v1/plugins/{plugin_id}/state")
     async def plugin_state(plugin_id: str, request: PluginStateRequest):
         if services.sessions.state != "idle":
@@ -193,7 +212,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         updates = request.model_dump(exclude_none=True)
         channels = updates.get("channels")
         if channels is not None and (
-            not channels or any(index not in range(4) for index in channels)
+            any(type(index) is not int or index not in range(4) for index in channels)
         ):
             raise HTTPException(status_code=422, detail="channels must contain 0..3")
         candidate = {**services.settings, **updates}
@@ -207,6 +226,10 @@ def create_app(services: RuntimeServices) -> FastAPI:
         services.settings.update(candidate)
         if "device_name" in updates:
             services.receiver.device_name = updates["device_name"]
+        if "channels" in updates:
+            selected = tuple(updates["channels"])
+            services.waveform.set_channel_indices(selected)
+            services.sessions.set_channel_indices(selected)
         if "plugin_settings" in updates:
             services.plugins.settings = updates["plugin_settings"]
         return services.settings
@@ -238,7 +261,13 @@ def create_app(services: RuntimeServices) -> FastAPI:
             raise HTTPException(status_code=409, detail="clock epoch anchor unavailable")
         services.waveform.add_marker("stop")
         try:
-            await services.receiver.stop_recording_sync()
+            try:
+                await services.receiver.stop_recording_sync()
+            except Exception as error:
+                message = f"Final clock sync failed; using existing fit: {error}"
+                if hasattr(services.sessions, "add_warning"):
+                    services.sessions.add_warning("time_sync", message)
+                LOGGER.warning(message)
             context = await services.sessions.stop(
                 clock_fit=services.receiver.time_sync.fit(),
                 epoch_anchor=services.receiver.epoch_anchor,

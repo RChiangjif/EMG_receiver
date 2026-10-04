@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from pathlib import Path
 import threading
 import webbrowser
@@ -75,11 +76,52 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--device-name")
     serve.add_argument("--sessions-dir", type=Path, default=Path.cwd() / "sessions")
     serve.add_argument("--config", type=Path, default=Path.cwd() / "emg_receiver.yaml")
+    diagnose = subcommands.add_parser(
+        "diagnose-time-sync",
+        help="capture raw BLE/time-sync evidence without the dashboard",
+    )
+    diagnose.add_argument("--address")
+    diagnose.add_argument("--device-name", default="EXG_34DA4082")
+    diagnose.add_argument("--duration", type=float, default=30)
+    diagnose.add_argument("--exchanges", type=int, default=8)
+    diagnose.add_argument("--timeout", type=float, default=1)
+    diagnose.add_argument("--interval", type=float, default=0.2)
+    diagnose.add_argument("--output")
+    diagnose.add_argument("--set-device-time", action="store_true")
+    diagnose.add_argument("--windows-clock", action="store_true")
+    train = subcommands.add_parser(
+        "train-hand-state",
+        help="train the paper/stone CH1 model from labeled recordings",
+    )
+    from emg_receiver.plugins.builtin.emg_hand_state.training import add_arguments
+
+    add_arguments(train)
     return command
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "diagnose-time-sync":
+        if (
+            args.duration <= 0
+            or not 0 <= args.exchanges <= 65536
+            or args.timeout <= 0
+            or args.interval < 0
+        ):
+            raise SystemExit(
+                "duration/timeout must be positive and exchanges must be in [0, 65536]"
+            )
+        from emg_receiver.tools.diagnose_time_sync import run
+
+        try:
+            asyncio.run(run(args))
+        except (OSError, RuntimeError) as error:
+            raise SystemExit(f"BLE diagnostic failed: {error}") from error
+        return 0
+    if args.command == "train-hand-state":
+        from emg_receiver.plugins.builtin.emg_hand_state.training import run_training
+
+        return run_training(args)
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be in 1..65535")
     services = build_services(

@@ -7,7 +7,12 @@ __pycache__/
 .agents/
 .codex/
 .worktrees/
+AGENTS.md
 emg_receiver.yaml
+
+# Local reference source and real training captures
+EMG_firmware_source_code/
+training_data/
 
 # Recorded EMG and camera data must stay local
 data/

@@ -3,12 +3,15 @@ name: Camera
 version: 1.0.0
 dependencies: []
 consumes: []
-produces: [camera.frames, camera.preview]
+produces: [camera.frames, camera.preview, camera.status]
 supports_recording: true
 settings_schema:
   source:
     type: string
     default: "0"
+  fourcc:
+    type: string
+    default: MJPG
   width:
     type: integer
     default: 640
@@ -18,3 +21,12 @@ settings_schema:
   fps:
     type: number
     default: 30
+  min_fps:
+    type: number
+    default: 20
+  buffer_size:
+    type: integer
+    default: 2
+  mirror:
+    type: boolean
+    default: false

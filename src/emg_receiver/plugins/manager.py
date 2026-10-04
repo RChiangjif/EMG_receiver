@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
+import sys
 from types import ModuleType
 from typing import Any, Callable
 
@@ -78,6 +79,23 @@ class PluginManager:
     def statuses(self) -> tuple[PluginStatus, ...]:
         return tuple(self._statuses.values())
 
+    def frontend_path(self, plugin_id: str) -> Path | None:
+        manifest = self.status(plugin_id).manifest
+        if manifest.frontend_module is None:
+            return None
+        if manifest.directory is None:
+            raise ValueError(f"plugin {plugin_id!r} has no source directory")
+        declared = Path(manifest.frontend_module)
+        if declared.is_absolute():
+            raise ValueError(f"plugin {plugin_id!r} frontend path is unsafe")
+        directory = manifest.directory.resolve()
+        path = (directory / declared).resolve()
+        if not path.is_relative_to(directory):
+            raise ValueError(f"plugin {plugin_id!r} frontend path is unsafe")
+        if not path.is_file():
+            raise FileNotFoundError(f"plugin {plugin_id!r} frontend file is missing")
+        return path
+
     async def enable(self, plugin_id: str) -> None:
         self._require_mutable()
         await self._enable(plugin_id, stack=())
@@ -86,6 +104,17 @@ class PluginManager:
         status = self.status(plugin_id)
         if status.state == "running":
             return
+        if status.state == "error" and plugin_id in self._instances:
+            failed_instance = self._instances[plugin_id]
+            try:
+                await failed_instance.stop()
+            except Exception as error:
+                self._set_state(plugin_id, "error", str(error))
+                raise PluginStartError(
+                    f"plugin {plugin_id!r} cleanup failed: {error}"
+                ) from error
+            self._instances.pop(plugin_id, None)
+            self._modules.pop(plugin_id, None)
         if plugin_id in stack:
             raise PluginStartError(f"plugin dependency cycle: {' -> '.join(stack + (plugin_id,))}")
         for dependency in status.manifest.dependencies:
@@ -148,12 +177,32 @@ class PluginManager:
     def _load_module(self, manifest: PluginManifest) -> ModuleType:
         assert manifest.directory is not None
         path = manifest.directory / "plugin.py"
-        module_name = f"emg_receiver_dynamic_plugin_{manifest.id.replace('-', '_')}"
+        package_name = f"emg_receiver_dynamic_plugin_{manifest.id.replace('-', '_')}"
+        module_name = f"{package_name}.plugin"
         spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load {path}")
+        previous_modules = {
+            name: module
+            for name, module in sys.modules.items()
+            if name == package_name or name.startswith(f"{package_name}.")
+        }
+        for name in previous_modules:
+            sys.modules.pop(name, None)
+        package = ModuleType(package_name)
+        package.__package__ = package_name
+        package.__path__ = [str(manifest.directory)]
+        sys.modules[package_name] = package
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            for name in tuple(sys.modules):
+                if name == package_name or name.startswith(f"{package_name}."):
+                    sys.modules.pop(name, None)
+            sys.modules.update(previous_modules)
+            raise
         return module
 
     def _set_state(self, plugin_id: str, state: str, error: str | None = None) -> None:

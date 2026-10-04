@@ -25,7 +25,25 @@
         <div><span class="index">01</span><h1>EXG WAVEFORM</h1></div>
         <span id="sample-count" class="metric">0 SAMPLES</span>
       </div>
-      <canvas id="waveform" width="1200" height="420" aria-label="EXG waveform"></canvas>
+      <div id="waveform-grid" class="waveform-grid" aria-label="EXG waveforms">
+        <article class="channel-chart">
+          <label><input id="channel-toggle-1" type="checkbox" data-channel-index="0"> CH1</label>
+          <canvas id="waveform-1" class="waveform-canvas" data-waveform-channel="CH1" width="800" height="150" aria-label="CH1 waveform"></canvas>
+        </article>
+        <article class="channel-chart">
+          <label><input id="channel-toggle-2" type="checkbox" data-channel-index="1"> CH2</label>
+          <canvas id="waveform-2" class="waveform-canvas" data-waveform-channel="CH2" width="800" height="150" aria-label="CH2 waveform"></canvas>
+        </article>
+        <article class="channel-chart">
+          <label><input id="channel-toggle-3" type="checkbox" data-channel-index="2"> CH3</label>
+          <canvas id="waveform-3" class="waveform-canvas" data-waveform-channel="CH3" width="800" height="150" aria-label="CH3 waveform"></canvas>
+        </article>
+        <article class="channel-chart">
+          <label><input id="channel-toggle-4" type="checkbox" data-channel-index="3"> CH4</label>
+          <canvas id="waveform-4" class="waveform-canvas" data-waveform-channel="CH4" width="800" height="150" aria-label="CH4 waveform"></canvas>
+        </article>
+      </div>
+      <div id="plugin-visualizations" class="plugin-visualizations"></div>
       <div id="warmup" class="notice">WAITING FOR STREAM</div>
     </section>
 
@@ -43,6 +61,7 @@
         <div class="camera-frame">
           <div id="camera-placeholder" class="camera-placeholder">CONNECTING</div>
           <img id="camera-preview" alt="Camera preview" hidden>
+          <canvas id="camera-overlay" aria-label="Hand tracking overlay"></canvas>
         </div>
       </section>
     </aside>

@@ -4,7 +4,12 @@ import unittest
 import numpy as np
 
 from emg_receiver.core.models import ExgBatch
-from emg_receiver.core.protocol import DataFrame, NUSStreamParser, SyncResponse
+from emg_receiver.core.protocol import (
+    DataFrame,
+    NUSStreamParser,
+    SyncResponse,
+    decode_data_frame,
+)
 
 
 def data_frame() -> bytes:
@@ -51,6 +56,17 @@ class StreamParserTests(unittest.TestCase):
         self.assertIsInstance(messages[1], SyncResponse)
         self.assertEqual(messages[1].sync_id, 7)
         self.assertEqual(messages[1].received_perf_ns, 20)
+
+    def test_decoder_rejects_non_24_bit_sensor_ticks(self):
+        frame = bytearray(data_frame())
+        frame[6:10] = (1 << 24).to_bytes(4, "little")
+        frame[10:14] = (1_572).to_bytes(4, "little")
+        for channel in range(4):
+            for sample in range(13):
+                frame[20 + channel * 52 + sample * 4 + 3] = sample + 1
+
+        with self.assertRaisesRegex(ValueError, "24-bit"):
+            decode_data_frame(bytes(frame))
 
 
 if __name__ == "__main__":
