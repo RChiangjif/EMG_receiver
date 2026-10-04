@@ -1,0 +1,109 @@
+# EMG Receiver
+
+本專案把 EXG BLE 接收、裝置／主機 time sync、即時波形、錄製、鏡頭與模型整合成
+一個只監聽 `127.0.0.1` 的網站。核心永遠只有一條 BLE 連線；鏡頭、MediaPipe 手勢、
+EXG paper/stone 與後續功能以 Python 外掛按需啟停。
+
+## 安裝
+
+建議使用原生 Python 3.11；程式也支援現有的 Python 3.10 環境。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+make install
+```
+
+MediaPipe 及 OpenCV 只在對應外掛啟用時 import。Apple Silicon 請使用 arm64 Python，
+不要透過 Rosetta 建立虛擬環境。
+
+## 啟動
+
+macOS：
+
+```bash
+make run
+```
+
+第一次使用時，macOS 會詢問 Bluetooth 與 Camera 權限；若曾拒絕，請至
+`System Settings → Privacy & Security → Bluetooth / Camera` 開啟終端機或 Python
+啟動器的權限。
+
+WSL2：
+
+```bash
+make list-usb
+make run-wsl
+```
+
+若裝置尚未 shared，先在系統管理員 PowerShell 執行
+`usbipd bind --busid <BUSID>`。Webcam 預設為 `/dev/video0`。
+
+瀏覽器入口為 <http://127.0.0.1:8765>。也可直接執行：
+
+```bash
+PYTHONPATH=src .venv/bin/python -m emg_receiver.cli serve \
+  --open --port 8765 --config emg_receiver.yaml
+```
+
+`emg_receiver.yaml` 在網站更新設定時原子寫入。改變錄製通道或 camera source 後，
+重新啟動 server 讓 acquisition service 套用新設定。
+
+## 操作模型
+
+- BLE 會依 `device_name` 自動尋找 `EXG_34DA4082`，也可從 API 掃描後指定裝置。
+- time-sync 與 10 秒 waveform warm-up 完成後才允許 Start。
+- 錄製開始後，外掛開關與錄製設定會鎖定到 Stop 完成。
+- `mediapipe_gesture` 會自動啟用其 `camera` 依賴。
+- 多個偵測模型可以同時執行；某個選配外掛失敗不會停止 EXG 核心錄製。
+
+## 新增外掛
+
+在 `src/emg_receiver/plugins/builtin/<plugin-id>/` 加入：
+
+```text
+manifest.yaml
+plugin.py
+```
+
+manifest 宣告 dependencies、consumes、produces、recording 與設定 schema；
+`plugin.py` 提供 `create_plugin()`，回傳實作以下 async lifecycle 的物件：
+
+```python
+start(context)
+stop()
+on_session_start(session)
+on_session_stop(session)
+```
+
+新增原始碼後需重啟 server；已探索的外掛可在網站即時啟停。
+
+## 錄製資料
+
+新錄製使用 schema v1：
+
+```text
+sessions/<session-id>/
+├── session.json
+├── events.ndjson
+├── exg/
+│   ├── samples.csv
+│   └── time_sync.json
+├── camera/
+│   ├── video.mp4
+│   └── frames.csv
+└── plugins/<plugin-id>/predictions.csv
+```
+
+EXG CSV 的 `timestamp_ns` 由 sensor tick、SY01/SR01 fit 與 host epoch anchor 產生；
+camera frames 與模型結果也使用 Unix nanosecond，可直接對齊。協定細節見
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
+
+## 驗證
+
+```bash
+make test
+```
+
+實機發佈前依 [`docs/hardware-smoke-test.md`](docs/hardware-smoke-test.md) 分別在
+WSL2 與 Mac M1 執行一次。

@@ -82,6 +82,34 @@ SYNC_CONFIG = SyncConfig(
 
 
 class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_notify_setup_runs_before_notification_subscription(self):
+        device = FakeDevice("EXG_34DA4082", "uuid")
+        FakeScanner.devices = [device]
+        events = []
+
+        class OrderedClient(FakeClient):
+            async def connect(self):
+                events.append("connect")
+                await super().connect()
+
+            async def start_notify(self, uuid, handler):
+                events.append("notify")
+                await super().start_notify(uuid, handler)
+
+        service = ConnectionService(scanner=FakeScanner, client_factory=OrderedClient)
+
+        async def before_notify(_client):
+            events.append("datetime")
+
+        await service.connect(
+            "EXG_34DA4082",
+            lambda *_args: None,
+            before_notify=before_notify,
+        )
+
+        self.assertEqual(events, ["connect", "datetime", "notify"])
+        await service.disconnect()
+
     async def test_name_selection_passes_scanned_device_object_to_client(self):
         wanted = FakeDevice("EXG_34DA4082", "CORE-BLUETOOTH-UUID")
         FakeScanner.devices = [FakeDevice("other", "1"), wanted]
@@ -161,6 +189,30 @@ class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recording_sync_collects_background_and_final_observations(self):
+        receiver = ReceiverService(
+            bus=EventBus(),
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+        )
+
+        class Client:
+            async def write_gatt_char(self, _uuid, payload, response=False):
+                sync_id = struct.unpack_from("<H", payload, 4)[0]
+                now = time.perf_counter_ns()
+                receiver.time_sync.handle_response(
+                    SyncResponse(sync_id, 10_000 + sync_id * 32, 10_000 + sync_id * 32, now)
+                )
+
+        receiver.connection.client = Client()
+        receiver.time_sync.ready = True
+
+        await receiver.start_recording_sync()
+        await asyncio.sleep(0.025)
+        await receiver.stop_recording_sync()
+
+        self.assertGreaterEqual(len(receiver.time_sync.observations), 2)
+
     async def test_valid_packet_publishes_typed_batch_and_updates_waveform(self):
         bus = EventBus()
         subscription = bus.subscribe("exg.samples", capacity=1)

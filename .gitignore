@@ -7,8 +7,12 @@ __pycache__/
 .agents/
 .codex/
 .worktrees/
+emg_receiver.yaml
 
 # Recorded EMG and camera data must stay local
 data/
 exg_program/data/
 mediapipe/data/
+sessions/
+session*.csv
+session*_recordingTime.txt

@@ -8,9 +8,11 @@ import webbrowser
 import uvicorn
 
 from emg_receiver.app import RuntimeServices, create_app
+from emg_receiver.config import ConfigStore, default_settings
 from emg_receiver.core.time_sync import load_sync_config
 from emg_receiver.core.waveform import WaveformService
 from emg_receiver.plugins.manager import PluginManager
+from emg_receiver.platforms import detect_platform
 from emg_receiver.recording.session import SessionManager
 from emg_receiver.runtime.event_bus import EventBus
 from emg_receiver.services.receiver import ReceiverService
@@ -22,18 +24,21 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 def build_services(
     *,
     sessions_directory: Path,
-    device_name: str,
+    device_name: str | None,
     auto_connect: bool,
+    config_path: Path | None = None,
 ) -> RuntimeServices:
     bus = EventBus()
-    settings = {
-        "device_name": device_name,
-        "channels": [0],
-        "sessions_directory": str(sessions_directory),
-        "plugin_settings": {},
-    }
-    waveform = WaveformService(channel_indices=(0,))
-    sessions = SessionManager(sessions_directory, channel_indices=(0,))
+    store = ConfigStore(config_path or Path.cwd() / "emg_receiver.yaml")
+    settings = store.load(
+        defaults=default_settings(detect_platform(), sessions_directory)
+    )
+    if device_name is not None:
+        settings["device_name"] = device_name
+    settings["sessions_directory"] = str(sessions_directory)
+    channels = tuple(settings["channels"])
+    waveform = WaveformService(channel_indices=channels)
+    sessions = SessionManager(sessions_directory, channel_indices=channels)
     plugins = PluginManager(
         PACKAGE_ROOT / "plugins" / "builtin",
         bus,
@@ -45,7 +50,7 @@ def build_services(
         waveform=waveform,
         sessions=sessions,
         sync_config=load_sync_config(PACKAGE_ROOT / "config" / "sync.yaml"),
-        device_name=device_name,
+        device_name=settings["device_name"],
     )
     return RuntimeServices(
         bus=bus,
@@ -55,6 +60,7 @@ def build_services(
         sessions=sessions,
         settings=settings,
         manage_receiver=auto_connect,
+        settings_store=store,
     )
 
 
@@ -65,8 +71,9 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--open", action="store_true", dest="open_browser")
     serve.add_argument("--no-auto-connect", action="store_true")
-    serve.add_argument("--device-name", default="EXG_34DA4082")
+    serve.add_argument("--device-name")
     serve.add_argument("--sessions-dir", type=Path, default=Path.cwd() / "sessions")
+    serve.add_argument("--config", type=Path, default=Path.cwd() / "emg_receiver.yaml")
     return command
 
 
@@ -78,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         sessions_directory=args.sessions_dir.expanduser().resolve(),
         device_name=args.device_name,
         auto_connect=not args.no_auto_connect,
+        config_path=args.config.expanduser().resolve(),
     )
     if args.open_browser:
         threading.Timer(

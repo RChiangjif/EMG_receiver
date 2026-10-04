@@ -48,7 +48,7 @@ EXG_YLIM = (-4.5e-4, 4.5e-4)
 
 BAT = False
 
-# Match the same advertised device selected by exg_program automatically.
+# Advertised device used by the development receiver.
 BLE_DEVICE_NAME = "EXG_34DA4082"
 BLE_SCAN_TIMEOUT = 8
 BLE_RETRY_DELAY = 2

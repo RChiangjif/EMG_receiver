@@ -2,7 +2,8 @@
 
 這個資料夾使用 EXG 板的 **CH1** 判斷目前手勢是 `paper`（張手）或
 `stone`（握拳）。CH2、CH3、CH4 完全不會用於訓練、推論或 EMG 顯示；ACC 只沿用
-`../exg_program` 的三軸顯示，不會送入模型。
+舊版程式曾顯示三軸 ACC，但 ACC 不會送入模型。新版即時推論已整合為
+localhost 網站的 `emg_hand_state` 外掛，這個資料夾保留離線訓練工具。
 
 模型是 NumPy 實作的小型神經網路：1 秒（250 點）的 CH1 視窗先轉成時域與頻域
 特徵，再經過 `13 -> 32 -> 16 -> 2` 的兩層 ReLU MLP。即時程式每 0.2 秒推論一次，
@@ -30,7 +31,7 @@ python realtime_hand_status.py
 
 畫面包含：
 
-- 最新 5 秒 CH1 波形（與 `../exg_program` 相同的 10 秒 buffer 與顯示濾波）
+- 最新 CH1 波形由 localhost 儀表板的 10 秒 buffer 與顯示濾波提供
 - 最新 5 秒三軸 ACC
 - 最新 5 秒 `PAPER`（藍）／`STONE`（橘）時間線
 - 目前狀態及平滑後信心值

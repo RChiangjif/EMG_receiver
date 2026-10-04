@@ -61,7 +61,13 @@ class ConnectionService:
             results.append(DeviceInfo(identifier, name, rssi))
         return results
 
-    async def connect(self, target: str, notification_handler) -> Any:
+    async def connect(
+        self,
+        target: str,
+        notification_handler,
+        *,
+        before_notify: Callable[[Any], Awaitable[None]] | None = None,
+    ) -> Any:
         devices = await self.scan()
         selected = next(
             (
@@ -76,6 +82,8 @@ class ConnectionService:
         client = self.client_factory(selected)
         await client.connect()
         try:
+            if before_notify is not None:
+                await before_notify(client)
             await client.start_notify(TX_UUID, notification_handler)
         except Exception:
             await client.disconnect()
@@ -107,12 +115,17 @@ class ConnectionService:
         on_connected: Callable[[Any], Awaitable[None]],
         stop_event: asyncio.Event,
         *,
+        before_notify: Callable[[Any], Awaitable[None]] | None = None,
         on_disconnected: Callable[[str], Awaitable[None]] | None = None,
         retry_delay: float = 2.0,
     ) -> None:
         while not stop_event.is_set():
             try:
-                client = await self.connect(target, notification_handler)
+                client = await self.connect(
+                    target,
+                    notification_handler,
+                    before_notify=before_notify,
+                )
                 await on_connected(client)
                 while getattr(client, "is_connected", False) and not stop_event.is_set():
                     try:

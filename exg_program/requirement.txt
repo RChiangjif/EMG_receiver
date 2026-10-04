@@ -1,4 +1,0 @@
-bleak
-matplotlib
-numpy
-scipy

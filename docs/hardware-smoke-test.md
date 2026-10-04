@@ -1,0 +1,17 @@
+# Hardware smoke test
+
+在 WSL2 與 Apple Silicon macOS 各執行一次，保存 session 供比較。
+
+1. 建立原生虛擬環境、執行 `make install`，確認 `python -c "import platform; print(platform.machine())"` 在 Mac 顯示 `arm64`。
+2. 啟動網站；確認只監聽 `127.0.0.1`，外部 Host/Origin 請求回覆 403。
+3. 開啟 EXG 板，確認頁面由 scanning 進入 connected、TS01 ready、time-sync locked。
+4. 等待 10 秒 warm-up；確認波形持續更新、sample counter 沒有非預期 gap。
+5. Start/Stop 一次純 EXG session；檢查 `session.json`、`samples.csv`、`time_sync.json`，且 timestamp 單調遞增。
+6. 啟用 camera；確認預覽、FPS 與權限錯誤提示。錄一段 session，檢查 MP4 與逐幀 timestamp。
+7. 啟用 MediaPipe；確認 camera 依賴自動啟用，OPEN/FIST/OTHER 結果與 CSV 產生。
+8. 啟用 EXG paper/stone；確認它與 MediaPipe 並行且沒有第二條 BLE 連線。
+9. 錄製中確認外掛按鈕與設定被鎖定；Stop 後恢復。
+10. 錄製中關閉 EXG 板；確認 session 標記 `interrupted` 且既有資料仍完成 final clock mapping。
+11. 比對 `exg/samples.csv`、`camera/frames.csv` 與 plugin CSV 的 `timestamp_ns` 範圍。
+
+WSL2 額外確認 `usbipd` attach 與 `/dev/video0`；macOS 額外測試拒絕再開啟 Bluetooth/Camera 權限後的提示與恢復流程。

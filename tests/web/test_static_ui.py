@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from emg_receiver.app import RuntimeServices, create_app
 from emg_receiver.runtime.event_bus import EventBus
 
-from test_api import FakePlugins, FakeReceiver, FakeSessions, FakeWaveform
+from tests.web.test_api import FakePlugins, FakeReceiver, FakeSessions, FakeWaveform
 
 
 class IdCollector(HTMLParser):

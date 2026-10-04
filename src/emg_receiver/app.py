@@ -25,6 +25,7 @@ class RuntimeServices:
     sessions: Any
     settings: dict[str, Any]
     manage_receiver: bool = False
+    settings_store: Any = None
 
     def snapshot(self) -> dict[str, Any]:
         active = self.sessions.active
@@ -173,6 +174,12 @@ def create_app(services: RuntimeServices) -> FastAPI:
         ):
             raise HTTPException(status_code=422, detail="channels must contain 0..3")
         services.settings.update(updates)
+        if "device_name" in updates:
+            services.receiver.device_name = updates["device_name"]
+        if "plugin_settings" in updates:
+            services.plugins.settings = updates["plugin_settings"]
+        if services.settings_store is not None:
+            services.settings_store.save(services.settings)
         return services.settings
 
     @app.post("/api/v1/sessions", status_code=201)
@@ -186,6 +193,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
                 participants=services.plugins.running_recording_plugins(),
                 settings=services.settings,
             )
+            await services.receiver.start_recording_sync()
         except Exception as error:
             services.plugins.set_mutations_locked(False)
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -199,6 +207,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         if services.receiver.epoch_anchor is None:
             raise HTTPException(status_code=409, detail="clock epoch anchor unavailable")
         try:
+            await services.receiver.stop_recording_sync()
             context = await services.sessions.stop(
                 clock_fit=services.receiver.time_sync.fit(),
                 epoch_anchor=services.receiver.epoch_anchor,

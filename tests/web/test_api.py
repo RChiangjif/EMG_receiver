@@ -44,6 +44,12 @@ class FakeReceiver:
     async def disconnect(self):
         self.connected_target = None
 
+    async def start_recording_sync(self):
+        self.recording_sync = True
+
+    async def stop_recording_sync(self):
+        self.recording_sync = False
+
 
 class FakePlugins:
     def __init__(self):

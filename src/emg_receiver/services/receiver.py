@@ -75,6 +75,8 @@ class ReceiverService:
         self._last_tick: int | None = None
         self._stop_event = asyncio.Event()
         self._runner: asyncio.Task[None] | None = None
+        self._recording_sync_task: asyncio.Task[None] | None = None
+        self._next_burst_id = 1
 
     async def start(self) -> None:
         if self._runner is not None and not self._runner.done():
@@ -84,14 +86,16 @@ class ReceiverService:
             self.connection.run_reconnecting(
                 self.device_name,
                 self.handle_notification,
-                self._initialize_connection,
+                self._establish_sync,
                 self._stop_event,
+                before_notify=self._prepare_connection,
                 on_disconnected=self.handle_disconnect,
                 retry_delay=self.reconnect_delay,
             )
         )
 
     async def stop(self) -> None:
+        await self._cancel_recording_sync()
         self._stop_event.set()
         await self.connection.disconnect()
         if self._runner is not None:
@@ -103,8 +107,12 @@ class ReceiverService:
     async def connect(self, target: str | None = None) -> None:
         self.status.state = "connecting"
         self._publish_status()
-        client = await self.connection.connect(target or self.device_name, self.handle_notification)
-        await self._initialize_connection(client)
+        client = await self.connection.connect(
+            target or self.device_name,
+            self.handle_notification,
+            before_notify=self._prepare_connection,
+        )
+        await self._establish_sync(client)
 
     async def disconnect(self) -> None:
         await self.connection.disconnect()
@@ -113,7 +121,57 @@ class ReceiverService:
     async def scan(self):
         return await self.connection.scan()
 
-    async def _initialize_connection(self, client) -> None:
+    async def start_recording_sync(self) -> None:
+        if self._recording_sync_task is not None and not self._recording_sync_task.done():
+            return
+        if self.connection.client is None or not self.time_sync.ready:
+            return
+        self._recording_sync_task = asyncio.create_task(self._background_sync_loop())
+
+    async def stop_recording_sync(self) -> None:
+        await self._cancel_recording_sync()
+        client = self.connection.client
+        if client is None or not self.time_sync.ready:
+            return
+        burst_id = self._next_burst_id
+        self._next_burst_id += 1
+        await self.time_sync.run_burst(
+            client,
+            count=self.time_sync.config.final_exchanges,
+            burst_id=burst_id,
+        )
+
+    async def _background_sync_loop(self) -> None:
+        try:
+            while self.connection.client is not None and self.time_sync.ready:
+                await asyncio.sleep(self.time_sync.config.background_interval_s)
+                client = self.connection.client
+                if client is None:
+                    break
+                burst_id = self._next_burst_id
+                self._next_burst_id += 1
+                await self.time_sync.run_burst(
+                    client,
+                    count=self.time_sync.config.background_exchanges,
+                    burst_id=burst_id,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.status.last_error = f"Background clock sync: {error}"
+            self._publish_status()
+
+    async def _cancel_recording_sync(self) -> None:
+        if self._recording_sync_task is None:
+            return
+        self._recording_sync_task.cancel()
+        try:
+            await self._recording_sync_task
+        except asyncio.CancelledError:
+            pass
+        self._recording_sync_task = None
+
+    async def _prepare_connection(self, client) -> None:
         self.parser.reset()
         self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
         self.time_sync.reset(self.tick_unwrapper)
@@ -126,6 +184,8 @@ class ReceiverService:
         await self._write_datetime(client)
         if self.datetime_settle_seconds:
             await asyncio.sleep(self.datetime_settle_seconds)
+
+    async def _establish_sync(self, client) -> None:
         before_ns = time.perf_counter_ns()
         epoch_ns = time.time_ns()
         after_ns = time.perf_counter_ns()
@@ -198,6 +258,7 @@ class ReceiverService:
             self._publish_status()
 
     async def handle_disconnect(self, reason: str) -> None:
+        await self._cancel_recording_sync()
         self.status.state = "disconnected"
         self.status.clock_ready = False
         self.status.protocol_ready = False

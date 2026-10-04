@@ -1,6 +1,1 @@
-bleak
-matplotlib
-numpy
-opencv-contrib-python==4.11.0.86
-mediapipe==1.0.1
-scipy
+-e .[camera,models]
