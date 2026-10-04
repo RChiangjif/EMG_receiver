@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EMG Receiver</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header id="status-bar" class="status-bar">
+    <div><span class="eyebrow">RECEIVER</span><strong>EMG / EXG CONTROL</strong></div>
+    <dl class="telemetry">
+      <div><dt>BLE</dt><dd id="ble-state">IDLE</dd></div>
+      <div><dt>TIME SYNC</dt><dd id="sync-state">WAIT</dd></div>
+      <div><dt>SESSION</dt><dd id="session-state">IDLE</dd></div>
+    </dl>
+    <div class="controls">
+      <button id="connect-button" type="button">CONNECT</button>
+      <button id="record-button" type="button" class="danger">START</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel waveform-panel">
+      <div class="panel-title">
+        <div><span class="index">01</span><h1>EXG WAVEFORM</h1></div>
+        <span id="sample-count" class="metric">0 SAMPLES</span>
+      </div>
+      <canvas id="waveform" width="1200" height="420" aria-label="EXG waveform"></canvas>
+      <div id="warmup" class="notice">WAITING FOR STREAM</div>
+    </section>
+
+    <aside>
+      <section class="panel">
+        <div class="panel-title"><div><span class="index">02</span><h2>MODULES</h2></div></div>
+        <div id="plugins" class="plugin-list"></div>
+      </section>
+
+      <section id="camera-panel" class="panel camera-panel" hidden>
+        <div class="panel-title"><div><span class="index">03</span><h2>CAMERA</h2></div></div>
+        <img id="camera-preview" alt="Camera preview">
+      </section>
+
+      <section class="panel event-panel">
+        <div class="panel-title"><div><span class="index">04</span><h2>EVENTS</h2></div></div>
+        <ol id="events" aria-live="polite"></ol>
+      </section>
+    </aside>
+  </main>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

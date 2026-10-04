@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from enum import Enum
+import threading
 from typing import Any
 
 
@@ -26,6 +27,11 @@ class Subscription:
         self.stream = stream
         self.loss_policy = loss_policy
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=capacity)
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+        self._thread_id = threading.get_ident()
         self.dropped_count = 0
         self.closed = False
 
@@ -42,6 +48,18 @@ class Subscription:
         self._bus._unsubscribe(self)
 
     def _publish(self, value: Any) -> None:
+        if self.closed:
+            return
+        if (
+            self._loop is not None
+            and self._loop.is_running()
+            and threading.get_ident() != self._thread_id
+        ):
+            self._loop.call_soon_threadsafe(self._publish_now, value)
+            return
+        self._publish_now(value)
+
+    def _publish_now(self, value: Any) -> None:
         if self.closed:
             return
         if self._queue.full():
@@ -73,8 +91,14 @@ class EventBus:
         return subscription
 
     def publish(self, stream: str, value: Any) -> None:
-        for subscription in tuple(self._subscriptions.get(stream, ())):
-            subscription._publish(value)
+        subscriptions = set(self._subscriptions.get(stream, ()))
+        if stream != "*":
+            subscriptions.update(self._subscriptions.get("*", ()))
+        for subscription in tuple(subscriptions):
+            if subscription.stream == "*":
+                subscription._publish((stream, value))
+            else:
+                subscription._publish(value)
 
     def _unsubscribe(self, subscription: Subscription) -> None:
         subscriptions = self._subscriptions.get(subscription.stream)

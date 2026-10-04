@@ -1,0 +1,56 @@
+import unittest
+import warnings
+from html.parser import HTMLParser
+
+warnings.filterwarnings(
+    "ignore",
+    message="Using `httpx` with `starlette.testclient` is deprecated.*",
+)
+
+from fastapi.testclient import TestClient
+
+from emg_receiver.app import RuntimeServices, create_app
+from emg_receiver.runtime.event_bus import EventBus
+
+from test_api import FakePlugins, FakeReceiver, FakeSessions, FakeWaveform
+
+
+class IdCollector(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+
+    def handle_starttag(self, _tag, attrs):
+        values = dict(attrs)
+        if "id" in values:
+            self.ids.add(values["id"])
+
+
+class StaticUiTests(unittest.TestCase):
+    def test_dashboard_exposes_instrument_regions_without_decorative_effects(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            services = RuntimeServices(
+                bus=EventBus(),
+                receiver=FakeReceiver(),
+                waveform=FakeWaveform(),
+                plugins=FakePlugins(),
+                sessions=FakeSessions(directory),
+                settings={},
+            )
+            client = TestClient(create_app(services))
+            html = client.get("/").text
+            css = client.get("/static/style.css").text.lower()
+
+        parser = IdCollector()
+        parser.feed(html)
+        self.assertTrue({"status-bar", "waveform", "plugins", "camera-panel"} <= parser.ids)
+        self.assertIn("color-scheme: dark", css)
+        self.assertNotIn("gradient(", css)
+        self.assertNotIn("backdrop-filter", css)
+        self.assertNotIn("@keyframes", css)
+
+
+if __name__ == "__main__":
+    unittest.main()
