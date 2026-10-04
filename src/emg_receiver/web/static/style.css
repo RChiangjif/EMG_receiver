@@ -16,7 +16,7 @@
 
 body {
   margin: 0;
-  min-width: 960px;
+  min-width: 0;
   background: var(--background);
   color: var(--text);
   font-size: 14px;
@@ -40,7 +40,7 @@ button.danger { border-color: #8f4545; }
 .status-bar {
   min-height: 72px;
   display: grid;
-  grid-template-columns: 1fr auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 28px;
   padding: 10px 18px;
@@ -55,7 +55,7 @@ button.danger { border-color: #8f4545; }
 }
 
 .eyebrow { display: block; margin-bottom: 5px; }
-.telemetry { display: flex; gap: 26px; margin: 0; }
+.telemetry { display: flex; flex-wrap: wrap; gap: 18px 26px; margin: 0; }
 .telemetry div { min-width: 88px; border-left: 1px solid var(--line); padding-left: 10px; }
 .telemetry dt { margin-bottom: 6px; }
 .telemetry dd { margin: 0; font: 700 13px/1 ui-monospace, monospace; }
@@ -63,11 +63,12 @@ button.danger { border-color: #8f4545; }
 
 main {
   display: grid;
-  grid-template-columns: minmax(620px, 2fr) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
   gap: 12px;
   padding: 12px;
 }
 
+aside, .waveform-panel { min-width: 0; }
 aside { display: grid; gap: 12px; align-content: start; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .panel-title { min-height: 46px; display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line); }
@@ -88,9 +89,22 @@ aside { display: grid; gap: 12px; align-content: start; }
 .plugin-state.running { color: var(--signal); }
 .plugin-state.error { color: var(--danger); }
 
-.camera-panel img { display: block; width: 100%; min-height: 200px; background: #050607; object-fit: contain; }
-.event-panel ol { margin: 0; padding: 0; max-height: 260px; overflow: auto; list-style: none; }
-.event-panel li { padding: 8px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font: 11px/1.4 ui-monospace, monospace; }
+.camera-frame { position: relative; min-height: 180px; aspect-ratio: 4 / 3; background: #050607; }
+.camera-panel img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.camera-panel img[hidden] { display: none; }
+.camera-placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font: 700 11px/1.2 ui-monospace, monospace; letter-spacing: .09em; }
+.camera-placeholder[hidden] { display: none; }
+
+@media (max-width: 900px) {
+  main { grid-template-columns: minmax(0, 1fr); }
+  #waveform { height: min(52vh, 460px); }
+}
+
+@media (max-width: 680px) {
+  .status-bar { grid-template-columns: minmax(0, 1fr) auto; gap: 14px; }
+  .telemetry { grid-column: 1 / -1; grid-row: 2; }
+  .controls { grid-column: 2; grid-row: 1; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; }

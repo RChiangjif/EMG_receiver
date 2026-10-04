@@ -82,6 +82,7 @@ class ReceiverService:
         if self._runner is not None and not self._runner.done():
             return
         self._stop_event = asyncio.Event()
+        await self.handle_retrying()
         self._runner = asyncio.create_task(
             self.connection.run_reconnecting(
                 self.device_name,
@@ -90,6 +91,7 @@ class ReceiverService:
                 self._stop_event,
                 before_notify=self._prepare_connection,
                 on_disconnected=self.handle_disconnect,
+                on_retrying=self.handle_retrying,
                 retry_delay=self.reconnect_delay,
             )
         )
@@ -284,6 +286,12 @@ class ReceiverService:
                 epoch_anchor=self.epoch_anchor,
                 observations=tuple(self.time_sync.observations),
             )
+
+    async def handle_retrying(self) -> None:
+        self.status.state = "connecting"
+        self.status.clock_ready = False
+        self.status.protocol_ready = False
+        self._publish_status()
 
     def readiness(self):
         from emg_receiver.recording.session import AcquisitionReadiness

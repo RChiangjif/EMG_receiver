@@ -7,13 +7,14 @@ const ui = {
   plugins: document.querySelector('#plugins'),
   cameraPanel: document.querySelector('#camera-panel'),
   camera: document.querySelector('#camera-preview'),
-  connect: document.querySelector('#connect-button'),
+  cameraState: document.querySelector('#camera-state'),
+  cameraPlaceholder: document.querySelector('#camera-placeholder'),
   record: document.querySelector('#record-button'),
-  events: document.querySelector('#events'),
   canvas: document.querySelector('#waveform'),
 };
 
 let state = null;
+let cameraStreaming = false;
 
 async function api(path, options = {}) {
   const response = await fetch(`/api/v1${path}`, {
@@ -29,7 +30,7 @@ async function api(path, options = {}) {
 
 function render(next) {
   state = next;
-  ui.ble.textContent = next.receiver.state.toUpperCase();
+  ui.ble.textContent = next.receiver.state === 'connected' ? 'CONNECTED' : 'CONNECTING';
   ui.sync.textContent = next.receiver.clock_ready ? 'LOCKED' : 'WAIT';
   ui.session.textContent = next.session.state.toUpperCase();
   ui.samples.textContent = `${next.waveform.received_samples} SAMPLES`;
@@ -42,7 +43,8 @@ function render(next) {
 }
 
 function renderPlugins(plugins, locked) {
-  ui.plugins.replaceChildren(...plugins.map((plugin) => {
+  const selectable = plugins.filter((plugin) => plugin.id !== 'camera');
+  ui.plugins.replaceChildren(...selectable.map((plugin) => {
     const row = document.createElement('div');
     row.className = 'plugin';
     const text = document.createElement('div');
@@ -61,9 +63,21 @@ function renderPlugins(plugins, locked) {
     row.append(text, control, status);
     return row;
   }));
-  const cameraRunning = plugins.some((item) => item.id === 'camera' && item.state === 'running');
-  ui.cameraPanel.hidden = !cameraRunning;
-  ui.camera.src = cameraRunning ? `/api/v1/camera/stream.mjpeg?t=${Date.now()}` : '';
+  renderCamera(plugins);
+}
+
+function renderCamera(plugins) {
+  const camera = plugins.find((item) => item.id === 'camera');
+  const running = camera?.state === 'running';
+  ui.cameraState.textContent = running ? 'CONNECTED' : 'CONNECTING';
+  ui.cameraPlaceholder.hidden = running;
+  ui.camera.hidden = !running;
+  if (running && !cameraStreaming) {
+    ui.camera.src = `/api/v1/camera/stream.mjpeg?t=${Date.now()}`;
+  } else if (!running && cameraStreaming) {
+    ui.camera.removeAttribute('src');
+  }
+  cameraStreaming = running;
 }
 
 function drawWaveform(waveform) {
@@ -86,16 +100,40 @@ function drawWaveform(waveform) {
     context.stroke();
   }
   const values = waveform.channels.CH1 || [];
-  if (values.length < 2) return;
-  context.strokeStyle = '#52d4a2';
-  context.lineWidth = ratio;
-  context.beginPath();
-  values.forEach((value, index) => {
-    const x = index * width / (values.length - 1);
-    const y = height / 2 - value / 0.00045 * height / 2;
-    if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+  if (values.length >= 2) {
+    context.strokeStyle = '#52d4a2';
+    context.lineWidth = ratio;
+    context.beginPath();
+    values.forEach((value, index) => {
+      const x = index * width / (values.length - 1);
+      const y = height / 2 - value / 0.00045 * height / 2;
+      if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+    });
+    context.stroke();
+  }
+  drawMarkers(context, waveform, width, height, ratio);
+}
+
+function drawMarkers(context, waveform, width, height, ratio) {
+  const times = waveform.time_s || [];
+  if (times.length < 2) return;
+  const first = times[0];
+  const last = times[times.length - 1];
+  if (last <= first) return;
+  (waveform.markers || []).forEach((marker) => {
+    const x = (marker.time_s - first) / (last - first) * width;
+    if (x < 0 || x > width) return;
+    const calibrated = marker.kind === 'calibrated';
+    context.strokeStyle = calibrated ? '#f2f4f5' : '#ff5c5c';
+    context.fillStyle = context.strokeStyle;
+    context.lineWidth = 2 * ratio;
+    context.beginPath();
+    context.moveTo(x, 0);
+    context.lineTo(x, height);
+    context.stroke();
+    context.font = `${11 * ratio}px ui-monospace, monospace`;
+    context.fillText(marker.kind.toUpperCase(), Math.min(x + 5 * ratio, width - 82 * ratio), 16 * ratio);
   });
-  context.stroke();
 }
 
 async function setPlugin(id, enabled) {
@@ -103,18 +141,9 @@ async function setPlugin(id, enabled) {
     await api(`/plugins/${id}/state`, { method: 'PUT', body: JSON.stringify({ enabled }) });
     render(await api('/state'));
   } catch (error) {
-    addEvent(`PLUGIN ${id}: ${error.message}`);
+    console.error(`PLUGIN ${id}:`, error);
   }
 }
-
-ui.connect.addEventListener('click', async () => {
-  try {
-    await api('/ble/connect', { method: 'POST', body: '{}' });
-    render(await api('/state'));
-  } catch (error) {
-    addEvent(`BLE: ${error.message}`);
-  }
-});
 
 ui.record.addEventListener('click', async () => {
   try {
@@ -125,16 +154,9 @@ ui.record.addEventListener('click', async () => {
     }
     render(await api('/state'));
   } catch (error) {
-    addEvent(`SESSION: ${error.message}`);
+    console.error('SESSION:', error);
   }
 });
-
-function addEvent(message) {
-  const item = document.createElement('li');
-  item.textContent = `${new Date().toLocaleTimeString()}  ${message}`;
-  ui.events.prepend(item);
-  while (ui.events.children.length > 30) ui.events.lastElementChild.remove();
-}
 
 function connectEvents() {
   const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -143,11 +165,17 @@ function connectEvents() {
     const event = JSON.parse(data);
     if (event.type === 'state.snapshot') render(event.payload);
     else if (event.type === 'waveform.snapshot') drawWaveform(event.payload);
-    else addEvent(`${event.type}: ${JSON.stringify(event.payload)}`);
+    else console.debug(event.type, event.payload);
   };
   socket.onclose = () => window.setTimeout(connectEvents, 1000);
 }
 
 render(await api('/state'));
 connectEvents();
-window.setInterval(async () => render(await api('/state')), 500);
+window.setInterval(async () => {
+  try {
+    render(await api('/state'));
+  } catch (error) {
+    console.error('STATE:', error);
+  }
+}, 500);

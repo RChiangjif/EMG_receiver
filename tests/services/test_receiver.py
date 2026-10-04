@@ -162,6 +162,38 @@ class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(connected.is_set())
         self.assertGreaterEqual(FlakyScanner.calls, 2)
 
+    async def test_reconnect_loop_announces_retry_before_waiting(self):
+        class FailingScanner(FakeScanner):
+            @classmethod
+            async def discover(cls, **_kwargs):
+                raise OSError("adapter unavailable")
+
+        events = []
+        stop = asyncio.Event()
+        service = ConnectionService(scanner=FailingScanner, client_factory=FakeClient)
+
+        async def on_disconnected(reason):
+            events.append(f"down:{reason}")
+
+        async def on_retrying():
+            events.append("retrying")
+            stop.set()
+
+        await asyncio.wait_for(
+            service.run_reconnecting(
+                "EXG_34DA4082",
+                lambda *_args: None,
+                lambda _client: None,
+                stop,
+                on_disconnected=on_disconnected,
+                on_retrying=on_retrying,
+                retry_delay=60,
+            ),
+            timeout=1,
+        )
+
+        self.assertEqual(events, ["down:adapter unavailable", "retrying"])
+
 
 class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_exchange_correlates_reply_and_produces_ready_fit(self):
@@ -189,6 +221,20 @@ class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retrying_state_is_connecting_and_keeps_last_error(self):
+        receiver = ReceiverService(
+            bus=EventBus(),
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+        )
+        receiver.status.state = "disconnected"
+        receiver.status.last_error = "adapter unavailable"
+
+        await receiver.handle_retrying()
+
+        self.assertEqual(receiver.status.state, "connecting")
+        self.assertEqual(receiver.status.last_error, "adapter unavailable")
+
     async def test_recording_sync_collects_background_and_final_observations(self):
         receiver = ReceiverService(
             bus=EventBus(),

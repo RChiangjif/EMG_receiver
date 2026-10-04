@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import warnings
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ warnings.filterwarnings(
 
 from fastapi.testclient import TestClient
 
-from emg_receiver.app import RuntimeServices, create_app
+from emg_receiver.app import RuntimeServices, _supervise_plugin, create_app
 from emg_receiver.config import ConfigStore
 from emg_receiver.core.models import ExgBatch
 from emg_receiver.core.time_sync import ClockFit
@@ -115,12 +116,19 @@ class FakeSessions:
 class FakeWaveform:
     ready = True
 
+    def __init__(self):
+        self.markers = []
+
+    def add_marker(self, kind):
+        self.markers.append(kind)
+
     def snapshot(self, max_points=1000):
         return {
             "ready": True,
             "received_samples": 2500,
             "time_s": [-0.004, 0.0],
             "channels": {"CH1": [0.0, 0.1]},
+            "markers": [],
         }
 
 
@@ -174,6 +182,7 @@ class ApiTests(unittest.TestCase):
         )
         self.assertEqual(stopped.status_code, 200)
         self.assertFalse(self.plugins.locked)
+        self.assertEqual(self.services.waveform.markers, ["start", "stop"])
 
     def test_foreign_host_and_origin_cannot_control_hardware(self):
         foreign_host = self.client.post(
@@ -234,6 +243,44 @@ class ApiTests(unittest.TestCase):
     def test_preview_requires_running_camera(self):
         response = self.client.get("/api/v1/camera/stream.mjpeg")
         self.assertEqual(response.status_code, 409)
+
+
+class PluginSupervisorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_supervisor_cleans_up_failed_camera_and_retries_until_running(self):
+        class RetryPlugins:
+            def __init__(self):
+                self.state = "disabled"
+                self.actions = []
+                self.running = asyncio.Event()
+
+            def status(self, _plugin_id):
+                return SimpleNamespace(state=self.state)
+
+            async def enable(self, plugin_id):
+                self.actions.append(("enable", plugin_id))
+                if self.actions.count(("enable", plugin_id)) == 1:
+                    self.state = "error"
+                    raise RuntimeError("camera not present")
+                self.state = "running"
+                self.running.set()
+
+            async def disable(self, plugin_id):
+                self.actions.append(("disable", plugin_id))
+                self.state = "disabled"
+
+        plugins = RetryPlugins()
+        task = asyncio.create_task(_supervise_plugin(plugins, "camera", retry_delay=0))
+        try:
+            await asyncio.wait_for(plugins.running.wait(), timeout=1)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(
+            plugins.actions,
+            [("enable", "camera"), ("disable", "camera"), ("enable", "camera")],
+        )
 
 
 if __name__ == "__main__":

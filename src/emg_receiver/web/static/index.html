@@ -15,7 +15,6 @@
       <div><dt>SESSION</dt><dd id="session-state">IDLE</dd></div>
     </dl>
     <div class="controls">
-      <button id="connect-button" type="button">CONNECT</button>
       <button id="record-button" type="button" class="danger">START</button>
     </div>
   </header>
@@ -36,14 +35,15 @@
         <div id="plugins" class="plugin-list"></div>
       </section>
 
-      <section id="camera-panel" class="panel camera-panel" hidden>
-        <div class="panel-title"><div><span class="index">03</span><h2>CAMERA</h2></div></div>
-        <img id="camera-preview" alt="Camera preview">
-      </section>
-
-      <section class="panel event-panel">
-        <div class="panel-title"><div><span class="index">04</span><h2>EVENTS</h2></div></div>
-        <ol id="events" aria-live="polite"></ol>
+      <section id="camera-panel" class="panel camera-panel">
+        <div class="panel-title">
+          <div><span class="index">03</span><h2>CAMERA</h2></div>
+          <span id="camera-state" class="metric">CONNECTING</span>
+        </div>
+        <div class="camera-frame">
+          <div id="camera-placeholder" class="camera-placeholder">CONNECTING</div>
+          <img id="camera-preview" alt="Camera preview" hidden>
+        </div>
       </section>
     </aside>
   </main>

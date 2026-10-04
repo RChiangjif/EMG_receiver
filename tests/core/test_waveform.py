@@ -52,6 +52,58 @@ class WaveformServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["channels"]["CH1"], [0.0, 2.0, 4.0, 7.0])
         self.assertEqual(snapshot["time_s"][-1], 0.0)
 
+    def test_calibration_marker_tracks_warmup_boundary_until_it_leaves_window(self):
+        waveform = WaveformService(
+            sample_rate=4,
+            window_seconds=1,
+            channel_indices=(0,),
+            apply_filter=False,
+        )
+
+        waveform.append(batch([1.0, 2.0], 10))
+        waveform.append(batch([3.0, 4.0, 5.0], 12))
+
+        self.assertEqual(
+            waveform.snapshot()["markers"],
+            [{"kind": "calibrated", "time_s": -0.25}],
+        )
+
+        waveform.append(batch([6.0, 7.0, 8.0, 9.0], 15))
+
+        self.assertEqual(waveform.snapshot()["markers"], [])
+
+    def test_recording_markers_move_with_the_rolling_window(self):
+        waveform = WaveformService(
+            sample_rate=4,
+            window_seconds=1,
+            channel_indices=(0,),
+            apply_filter=False,
+        )
+        waveform.append(batch([1.0, 2.0, 3.0, 4.0, 5.0], 10))
+        waveform.add_marker("start")
+        waveform.append(batch([6.0, 7.0], 15))
+        waveform.add_marker("stop")
+
+        self.assertEqual(
+            waveform.snapshot()["markers"],
+            [
+                {"kind": "calibrated", "time_s": -0.75},
+                {"kind": "start", "time_s": -0.5},
+                {"kind": "stop", "time_s": 0.0},
+            ],
+        )
+
+        waveform.append(batch([8.0, 9.0, 10.0], 17))
+
+        self.assertEqual(
+            waveform.snapshot()["markers"],
+            [{"kind": "stop", "time_s": -0.75}],
+        )
+
+        waveform.append(batch([11.0], 20))
+
+        self.assertEqual(waveform.snapshot()["markers"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

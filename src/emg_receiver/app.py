@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+import logging
 from pathlib import Path
 import time
 from typing import Any
@@ -17,6 +19,7 @@ from emg_receiver.config import validate_settings
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 INTERNAL_EVENT_STREAMS = {"exg.samples", "camera.frames", "camera.preview"}
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -29,6 +32,8 @@ class RuntimeServices:
     settings: dict[str, Any]
     manage_receiver: bool = False
     settings_store: Any = None
+    auto_plugins: tuple[str, ...] = ("camera",)
+    plugin_retry_delay: float = 2.0
 
     def snapshot(self) -> dict[str, Any]:
         active = self.sessions.active
@@ -99,11 +104,25 @@ def create_app(services: RuntimeServices) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app):
+        plugin_tasks = [
+            asyncio.create_task(
+                _supervise_plugin(
+                    services.plugins,
+                    plugin_id,
+                    retry_delay=services.plugin_retry_delay,
+                )
+            )
+            for plugin_id in services.auto_plugins
+        ]
         if services.manage_receiver:
             await services.receiver.start()
         try:
             yield
         finally:
+            for task in plugin_tasks:
+                task.cancel()
+            if plugin_tasks:
+                await asyncio.gather(*plugin_tasks, return_exceptions=True)
             services.plugins.set_mutations_locked(False)
             for status in reversed(services.plugins.statuses()):
                 if status.state in {"running", "error"}:
@@ -204,6 +223,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
                 settings=services.settings,
             )
             await services.receiver.start_recording_sync()
+            services.waveform.add_marker("start")
         except Exception as error:
             services.plugins.set_mutations_locked(False)
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -216,6 +236,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
             raise HTTPException(status_code=404, detail="active session not found")
         if services.receiver.epoch_anchor is None:
             raise HTTPException(status_code=409, detail="clock epoch anchor unavailable")
+        services.waveform.add_marker("stop")
         try:
             await services.receiver.stop_recording_sync()
             context = await services.sessions.stop(
@@ -284,6 +305,22 @@ def create_app(services: RuntimeServices) -> FastAPI:
         )
 
     return app
+
+
+async def _supervise_plugin(plugins, plugin_id: str, *, retry_delay: float) -> None:
+    while True:
+        try:
+            status = plugins.status(plugin_id)
+            if status.state == "error":
+                await plugins.disable(plugin_id)
+                status = plugins.status(plugin_id)
+            if status.state != "running":
+                await plugins.enable(plugin_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            LOGGER.warning("Auto-start %s failed; retrying: %s", plugin_id, error)
+        await asyncio.sleep(retry_delay)
 
 
 def _event(event_type: str, source: str, payload: Any) -> dict[str, Any]:

@@ -117,6 +117,7 @@ class ConnectionService:
         *,
         before_notify: Callable[[Any], Awaitable[None]] | None = None,
         on_disconnected: Callable[[str], Awaitable[None]] | None = None,
+        on_retrying: Callable[[], Awaitable[None]] | None = None,
         retry_delay: float = 2.0,
     ) -> None:
         while not stop_event.is_set():
@@ -142,6 +143,8 @@ class ConnectionService:
             finally:
                 await self.disconnect()
             if not stop_event.is_set():
+                if on_retrying is not None:
+                    await on_retrying()
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=retry_delay)
                 except asyncio.TimeoutError:
