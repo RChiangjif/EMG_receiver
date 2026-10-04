@@ -1,5 +1,0 @@
-bleak
-matplotlib
-numpy
-PyYAML
-scipy
