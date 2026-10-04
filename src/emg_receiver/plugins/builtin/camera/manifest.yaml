@@ -1,0 +1,20 @@
+id: camera
+name: Camera
+version: 1.0.0
+dependencies: []
+consumes: []
+produces: [camera.frames, camera.preview]
+supports_recording: true
+settings_schema:
+  source:
+    type: string
+    default: "0"
+  width:
+    type: integer
+    default: 640
+  height:
+    type: integer
+    default: 480
+  fps:
+    type: number
+    default: 30

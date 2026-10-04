@@ -1,0 +1,11 @@
+id: emg_hand_state
+name: EXG Paper / Stone
+version: 1.0.0
+dependencies: []
+consumes: [exg.samples]
+produces: [plugin.result.emg_hand_state]
+supports_recording: true
+settings_schema:
+  model:
+    type: string
+    default: assets/hand_state_model.npz

@@ -1,0 +1,17 @@
+id: mediapipe_gesture
+name: MediaPipe Gesture
+version: 1.0.0
+dependencies: [camera]
+consumes: [camera.frames]
+produces: [plugin.result.mediapipe_gesture, camera.preview]
+supports_recording: true
+settings_schema:
+  model:
+    type: string
+    default: assets/gesture_recognizer.task
+  max_hands:
+    type: integer
+    default: 1
+  confidence:
+    type: number
+    default: 0.6
