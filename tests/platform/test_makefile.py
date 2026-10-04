@@ -20,6 +20,7 @@ class WslLauncherTests(unittest.TestCase):
 
         self.assertIn("run-wsl: attach-usb run", makefile)
         self.assertNotIn("run-wsl: list-usb", makefile)
+        self.assertIn("-m emg_receiver.wsl_usb", makefile)
 
 
 if __name__ == "__main__":

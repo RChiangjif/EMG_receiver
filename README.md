@@ -35,11 +35,10 @@ WSL2：
 make run-wsl
 ```
 
-這個指令會自動尋找並 attach 設定的 Bluetooth／Camera USB 裝置，啟動網站後再依
-廣播名稱 `EXG_34DA4082` 自動連接 EXG，不需要先列出 USB 裝置。
-
-若裝置尚未 shared，先在系統管理員 PowerShell 執行
-`usbipd bind --busid <BUSID>`。Webcam 預設為 `/dev/video0`。
+這個指令會自動尋找設定的 Bluetooth／Camera USB 裝置。裝置尚未 shared 時才會
+跳出 Windows UAC，確認後自動 bind、attach 並啟動網站；已 shared 的裝置不要求
+管理員權限。網站啟動後會依廣播名稱 `EXG_34DA4082` 自動連接 EXG，不顯示 USB
+清單。Webcam 是選用裝置，未接上時仍會啟動核心服務；預設來源為 `/dev/video0`。
 
 瀏覽器入口為 <http://127.0.0.1:8765>。也可直接執行：
 
