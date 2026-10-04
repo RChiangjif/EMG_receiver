@@ -131,4 +131,3 @@ existing sessions, root recordings, and firmware sources are untouched.
   output. Disconnect, disk pressure, and plugin failure are explicit.
 - Automated tests use fake BLE, camera, streams, and plugins. Hardware smoke
   checklists cover both supported platforms.
-

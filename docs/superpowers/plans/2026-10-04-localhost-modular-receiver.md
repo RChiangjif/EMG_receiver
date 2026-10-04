@@ -141,4 +141,3 @@
 - [ ] Migrate remaining reusable tests/assets, remove superseded entrypoints, then remove authorized `exg_program/` code/data.
 - [ ] Run the full suite, compile/import checks, and no-hardware server smoke test.
 - [ ] Commit `refactor: complete cross-platform localhost migration`.
-
