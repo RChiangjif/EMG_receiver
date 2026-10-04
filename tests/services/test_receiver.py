@@ -1,0 +1,236 @@
+import asyncio
+import struct
+import time
+import unittest
+from types import SimpleNamespace
+
+from emg_receiver.core.protocol import RX_UUID, SyncResponse
+from emg_receiver.core.time_sync import SyncConfig, SyncObservation
+from emg_receiver.core.waveform import WaveformService
+from emg_receiver.runtime.event_bus import EventBus
+from emg_receiver.services.connection import ConnectionService
+from emg_receiver.services.receiver import ReceiverService
+from emg_receiver.services.time_sync_runtime import TimeSyncRuntime
+
+
+class FakeDevice:
+    def __init__(self, name: str, address: str):
+        self.name = name
+        self.address = address
+
+
+class FakeScanner:
+    devices = []
+    calls = 0
+
+    @classmethod
+    async def discover(cls, **_kwargs):
+        cls.calls += 1
+        return {
+            device.address: (
+                device,
+                SimpleNamespace(local_name=device.name, rssi=-42),
+            )
+            for device in cls.devices
+        }
+
+
+class FakeClient:
+    def __init__(self, device):
+        self.device = device
+        self.is_connected = False
+        self.notification_handler = None
+
+    async def connect(self):
+        self.is_connected = True
+
+    async def start_notify(self, _uuid, handler):
+        self.notification_handler = handler
+
+    async def stop_notify(self, _uuid):
+        pass
+
+    async def disconnect(self):
+        self.is_connected = False
+
+
+def ts01_frame(first_tick=1_000, last_tick=2_572, first_counter=1) -> bytes:
+    frame = bytearray(232)
+    frame[:2] = b"\xAD\xDE"
+    frame[2:6] = b"TS01"
+    frame[6:10] = first_tick.to_bytes(4, "little")
+    frame[10:14] = last_tick.to_bytes(4, "little")
+    for channel in range(4):
+        for sample in range(13):
+            offset = 20 + channel * 52 + sample * 4
+            frame[offset + 3] = (first_counter - 1 + sample) % 250 + 1
+    frame[228:230] = b"\xEF\xBE"
+    return bytes(frame)
+
+
+SYNC_CONFIG = SyncConfig(
+    sensor_tick_hz=32_768,
+    initial_exchanges=2,
+    exchange_interval_ms=1,
+    minimum_initial_accepted=1,
+    background_interval_s=0.01,
+    background_exchanges=1,
+    final_exchanges=1,
+    response_timeout_ms=100,
+    lowest_rtt_fraction=1.0,
+)
+
+
+class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_name_selection_passes_scanned_device_object_to_client(self):
+        wanted = FakeDevice("EXG_34DA4082", "CORE-BLUETOOTH-UUID")
+        FakeScanner.devices = [FakeDevice("other", "1"), wanted]
+        created = []
+
+        def factory(device):
+            created.append(device)
+            return FakeClient(device)
+
+        service = ConnectionService(scanner=FakeScanner, client_factory=factory)
+        await service.connect("EXG_34DA4082", lambda *_args: None)
+
+        self.assertIs(created[0], wanted)
+        self.assertEqual(service.device.name, "EXG_34DA4082")
+        await service.disconnect()
+
+    async def test_reconnect_loop_retries_after_scan_failure(self):
+        wanted = FakeDevice("EXG_34DA4082", "device-id")
+
+        class FlakyScanner(FakeScanner):
+            calls = 0
+
+            @classmethod
+            async def discover(cls, **kwargs):
+                cls.calls += 1
+                if cls.calls == 1:
+                    raise OSError("adapter restarting")
+                cls.devices = [wanted]
+                return await super().discover(**kwargs)
+
+        connected = asyncio.Event()
+        stop = asyncio.Event()
+        service = ConnectionService(scanner=FlakyScanner, client_factory=FakeClient)
+
+        async def on_connected(_client):
+            connected.set()
+            stop.set()
+
+        await asyncio.wait_for(
+            service.run_reconnecting(
+                "EXG_34DA4082",
+                lambda *_args: None,
+                on_connected,
+                stop,
+                retry_delay=0,
+            ),
+            timeout=1,
+        )
+
+        self.assertTrue(connected.is_set())
+        self.assertGreaterEqual(FlakyScanner.calls, 2)
+
+
+class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exchange_correlates_reply_and_produces_ready_fit(self):
+        runtime = TimeSyncRuntime(SYNC_CONFIG)
+
+        class Client:
+            async def write_gatt_char(self, uuid, payload, response=False):
+                self.uuid = uuid
+                self.response = response
+                sync_id = struct.unpack_from("<H", payload, 4)[0]
+                runtime.handle_response(
+                    SyncResponse(
+                        sync_id,
+                        10_000 + sync_id * 32,
+                        10_000 + sync_id * 32,
+                        time.perf_counter_ns(),
+                    )
+                )
+
+        observations = await runtime.run_burst(Client(), count=2, burst_id=0)
+
+        self.assertEqual(len(observations), 2)
+        self.assertTrue(runtime.ready)
+        self.assertEqual(runtime.fit().accepted_count, 2)
+
+
+class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_valid_packet_publishes_typed_batch_and_updates_waveform(self):
+        bus = EventBus()
+        subscription = bus.subscribe("exg.samples", capacity=1)
+        waveform = WaveformService(
+            sample_rate=13,
+            window_seconds=1,
+            channel_indices=(0,),
+            apply_filter=False,
+        )
+        receiver = ReceiverService(
+            bus=bus,
+            waveform=waveform,
+            sync_config=SYNC_CONFIG,
+        )
+
+        receiver.handle_notification(None, ts01_frame())
+        received = await subscription.get()
+
+        self.assertEqual(received.sample_count, 13)
+        self.assertEqual(int(received.sensor_ticks[0]), 1_000)
+        self.assertEqual(int(received.sensor_ticks[-1]), 2_572)
+        self.assertTrue(waveform.ready)
+        self.assertTrue(receiver.status.protocol_ready)
+
+    async def test_counter_gap_is_rejected_without_publishing(self):
+        bus = EventBus()
+        subscription = bus.subscribe("exg.samples", capacity=1)
+        receiver = ReceiverService(
+            bus=bus,
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+        )
+        frame = bytearray(ts01_frame())
+        frame[20 + 5 * 4 + 3] = 99
+
+        receiver.handle_notification(None, bytes(frame))
+
+        with self.assertRaises(asyncio.QueueEmpty):
+            subscription.get_nowait()
+        self.assertIn("counter", receiver.status.last_error.lower())
+
+    async def test_disconnect_interrupts_active_session_with_available_fit(self):
+        class Sessions:
+            state = "recording"
+
+            def __init__(self):
+                self.reason = None
+
+            async def interrupt(self, reason, **kwargs):
+                self.reason = reason
+                self.kwargs = kwargs
+
+        sessions = Sessions()
+        receiver = ReceiverService(
+            bus=EventBus(),
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+            sessions=sessions,
+        )
+        receiver.time_sync.observations.append(
+            SyncObservation(1, 1_000_000, 10_000, 10_000, 1_020_000, 0)
+        )
+        receiver.time_sync.ready = True
+        receiver.epoch_anchor = (2_000_000_000, 1_010_000)
+
+        await receiver.handle_disconnect("BLE disconnected")
+
+        self.assertEqual(sessions.reason, "BLE disconnected")
+        self.assertIn("clock_fit", sessions.kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

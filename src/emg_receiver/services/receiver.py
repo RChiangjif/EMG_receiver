@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import time
+from typing import Any
+
+import numpy as np
+
+from emg_receiver.core.models import ExgBatch
+from emg_receiver.core.protocol import (
+    DataFrame,
+    NUSStreamParser,
+    RX_UUID,
+    SyncResponse,
+    build_datetime_command,
+    decode_data_frame,
+)
+from emg_receiver.core.time_sync import (
+    AmbiguousTickGap,
+    SyncConfig,
+    TickUnwrapper,
+    expand_packet_ticks,
+)
+from emg_receiver.core.waveform import WaveformService
+from emg_receiver.recording.session import SessionOverflow
+from emg_receiver.runtime.event_bus import EventBus
+from .connection import ConnectionService
+from .time_sync_runtime import TimeSyncRuntime
+
+
+@dataclass
+class ReceiverStatus:
+    state: str = "idle"
+    device_id: str | None = None
+    device_name: str | None = None
+    protocol_ready: bool = False
+    clock_ready: bool = False
+    last_error: str | None = None
+    packet_count: int = 0
+    sample_count: int = 0
+    counter_gaps: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class ReceiverService:
+    def __init__(
+        self,
+        *,
+        bus: EventBus,
+        waveform: WaveformService,
+        sync_config: SyncConfig,
+        sessions=None,
+        connection: ConnectionService | None = None,
+        device_name: str = "EXG_34DA4082",
+        reconnect_delay: float = 2.0,
+        datetime_settle_seconds: float = 1.0,
+    ) -> None:
+        self.bus = bus
+        self.waveform = waveform
+        self.sessions = sessions
+        self.connection = connection or ConnectionService()
+        self.device_name = device_name
+        self.reconnect_delay = reconnect_delay
+        self.datetime_settle_seconds = datetime_settle_seconds
+        self.status = ReceiverStatus()
+        self.parser = NUSStreamParser()
+        self.tick_unwrapper = TickUnwrapper(sync_config.sensor_tick_hz)
+        self.time_sync = TimeSyncRuntime(sync_config, self.tick_unwrapper)
+        self.epoch_anchor: tuple[int, int] | None = None
+        self._last_counter: int | None = None
+        self._last_tick: int | None = None
+        self._stop_event = asyncio.Event()
+        self._runner: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        if self._runner is not None and not self._runner.done():
+            return
+        self._stop_event = asyncio.Event()
+        self._runner = asyncio.create_task(
+            self.connection.run_reconnecting(
+                self.device_name,
+                self.handle_notification,
+                self._initialize_connection,
+                self._stop_event,
+                on_disconnected=self.handle_disconnect,
+                retry_delay=self.reconnect_delay,
+            )
+        )
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        await self.connection.disconnect()
+        if self._runner is not None:
+            await self._runner
+        self._runner = None
+        self.status.state = "stopped"
+        self._publish_status()
+
+    async def connect(self, target: str | None = None) -> None:
+        self.status.state = "connecting"
+        self._publish_status()
+        client = await self.connection.connect(target or self.device_name, self.handle_notification)
+        await self._initialize_connection(client)
+
+    async def disconnect(self) -> None:
+        await self.connection.disconnect()
+        await self.handle_disconnect("Disconnected by user")
+
+    async def scan(self):
+        return await self.connection.scan()
+
+    async def _initialize_connection(self, client) -> None:
+        self.parser.reset()
+        self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
+        self.time_sync.reset(self.tick_unwrapper)
+        self._last_counter = None
+        self._last_tick = None
+        self.status = ReceiverStatus(state="synchronizing")
+        device = self.connection.device
+        self.status.device_id = str(getattr(device, "address", "")) or None
+        self.status.device_name = getattr(device, "name", None)
+        await self._write_datetime(client)
+        if self.datetime_settle_seconds:
+            await asyncio.sleep(self.datetime_settle_seconds)
+        before_ns = time.perf_counter_ns()
+        epoch_ns = time.time_ns()
+        after_ns = time.perf_counter_ns()
+        self.epoch_anchor = (epoch_ns, (before_ns + after_ns) // 2)
+        await self.time_sync.run_burst(
+            client,
+            count=self.time_sync.config.initial_exchanges,
+            burst_id=0,
+        )
+        self.status.clock_ready = self.time_sync.ready
+        self.status.state = "connected" if self.time_sync.ready else "sync_error"
+        if not self.time_sync.ready:
+            self.status.last_error = "Initial clock synchronization failed"
+        self._publish_status()
+
+    async def _write_datetime(self, client) -> None:
+        command = build_datetime_command(datetime.now())
+        try:
+            await client.write_gatt_char(RX_UUID, command, response=True)
+        except Exception:
+            await client.write_gatt_char(RX_UUID, command, response=False)
+
+    def handle_notification(self, _sender, data: bytearray | bytes) -> None:
+        received_perf_ns = time.perf_counter_ns()
+        for message in self.parser.feed(data, received_perf_ns):
+            if isinstance(message, SyncResponse):
+                self.time_sync.handle_response(message)
+                continue
+            if not isinstance(message, DataFrame):
+                continue
+            try:
+                decoded = decode_data_frame(message.payload)
+                ticks = expand_packet_ticks(
+                    decoded.first_tick,
+                    decoded.last_tick,
+                    tuple(int(value) for value in decoded.counters),
+                    self.tick_unwrapper,
+                    message.received_perf_ns,
+                )
+                if self._last_tick is not None and ticks[0] <= self._last_tick:
+                    raise ValueError("out-of-order sensor tick")
+                if (
+                    self._last_counter is not None
+                    and int(decoded.counters[0]) != self._last_counter % 250 + 1
+                ):
+                    self.status.counter_gaps += 1
+                self._last_tick = ticks[-1]
+                self._last_counter = int(decoded.counters[-1])
+                batch = ExgBatch(
+                    sensor_ticks=np.asarray(ticks, dtype=np.uint64),
+                    counters=decoded.counters,
+                    channels=decoded.channels,
+                    received_perf_ns=message.received_perf_ns,
+                )
+            except (ValueError, AmbiguousTickGap) as error:
+                self.status.last_error = str(error)
+                self._publish_status()
+                continue
+            self.status.protocol_ready = True
+            self.status.packet_count += 1
+            self.status.sample_count += batch.sample_count
+            self.waveform.append(batch)
+            self.bus.publish("exg.samples", batch)
+            if self.sessions is not None and self.sessions.state == "recording":
+                try:
+                    self.sessions.record_batch(batch)
+                except SessionOverflow as error:
+                    self.status.last_error = str(error)
+                    self._schedule_interrupt(str(error))
+            self._publish_status()
+
+    async def handle_disconnect(self, reason: str) -> None:
+        self.status.state = "disconnected"
+        self.status.clock_ready = False
+        self.status.protocol_ready = False
+        self.status.last_error = reason
+        self._publish_status()
+        if (
+            self.sessions is not None
+            and self.sessions.state in {"recording", "failed"}
+            and self.time_sync.ready
+            and self.epoch_anchor is not None
+        ):
+            await self.sessions.interrupt(
+                reason,
+                clock_fit=self.time_sync.fit(),
+                epoch_anchor=self.epoch_anchor,
+                observations=tuple(self.time_sync.observations),
+            )
+
+    def readiness(self):
+        from emg_receiver.recording.session import AcquisitionReadiness
+
+        return AcquisitionReadiness(
+            protocol=self.status.protocol_ready,
+            clock=self.status.clock_ready,
+            waveform=self.waveform.ready,
+        )
+
+    def _schedule_interrupt(self, reason: str) -> None:
+        try:
+            asyncio.get_running_loop().create_task(self.handle_disconnect(reason))
+        except RuntimeError:
+            pass
+
+    def _publish_status(self) -> None:
+        self.bus.publish("receiver.status", self.status.as_dict())
