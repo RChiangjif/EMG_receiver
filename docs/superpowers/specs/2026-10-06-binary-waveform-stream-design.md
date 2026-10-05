@@ -7,10 +7,10 @@ streams each newly received EXG or accelerometer batch once. The browser builds
 its own bounded five-second preview from those increments. Recording remains a
 server-side responsibility and never depends on browser connectivity or speed.
 
-This change must preserve the device sample rate and the current live update
-rate. It improves latency by removing redundant filtering, JSON serialization,
-transfer, parsing, slicing, and allocation of historical samples on every
-packet.
+This change must preserve the device sample rate and render the foreground live
+preview at a target 60 frames per second. It improves latency by removing
+redundant filtering, JSON serialization, transfer, parsing, slicing, and
+allocation of historical samples on every packet.
 
 ## Current Bottleneck
 
@@ -130,11 +130,19 @@ Incoming frames are decoded with `DataView` and copied directly into the ring
 buffers. Absolute sample indices preserve gaps. No array grows with runtime,
 and no repeated `slice()` of a ten-second history is required.
 
-An incoming frame marks the preview dirty and schedules at most one
-`requestAnimationFrame` callback. All received samples enter the ring buffer;
-render scheduling only coalesces redundant paint requests if multiple batches
-arrive within one physical display refresh. It does not reduce the device or
-WebSocket sample rate.
+While the waveform connection is active and the page is visible, a
+`requestAnimationFrame` loop renders at a target 60 FPS. The loop uses monotonic
+arrival time and the latest absolute sample index to move the time axis smoothly
+between device batches without inventing or interpolating sample values. Newly
+received samples enter the ring buffer immediately; the next animation frame
+draws them. Displays whose refresh rate exceeds 60 Hz are capped with a
+16.67 ms render interval, while normal browser background-tab throttling is
+allowed when the preview is not visible.
+
+The binary WebSocket still sends each device batch immediately when it arrives.
+It does not split or duplicate a batch merely to create 60 network messages per
+second. Network cadence therefore remains tied to real data availability, while
+visual cadence is 60 FPS.
 
 The existing four EXG canvases, ACC canvas, markers, channel selection, and
 five-second time axis remain. Disabled channels retain empty buffers and incur
@@ -174,8 +182,8 @@ Focused automated coverage will verify:
 - exact binary header and EXG/ACC payload layout;
 - incremental frames contain only the new batch, not rolling history;
 - the browser ring buffer wraps at five seconds and preserves absolute gaps;
-- all samples are accepted while paints are coalesced with
-  `requestAnimationFrame`;
+- all samples are accepted while a fake animation clock verifies foreground
+  rendering at 60 FPS without duplicating or interpolating samples;
 - raw server-side recording remains complete when no waveform client exists or
   when the preview subscription drops batches;
 - module events remain independent from waveform traffic;
@@ -189,7 +197,10 @@ least an order of magnitude relative to the current full-snapshot stream.
 
 - Live preview begins with the next device packet and shows a rolling five-second
   window without replaying history.
-- The source packet/update cadence is unchanged; no fixed FPS throttle is added.
+- The foreground waveform display targets 60 FPS through
+  `requestAnimationFrame`; background tabs may follow normal browser throttling.
+- The source packet cadence is unchanged; no WebSocket throttle or artificial
+  packet duplication is added.
 - Browser waveform traffic scales with new samples, not window length.
 - Starting, stopping, disconnecting, or slowing the browser cannot alter the
   recorded sample count or files.
