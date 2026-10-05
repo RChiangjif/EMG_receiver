@@ -121,12 +121,29 @@ class StaticUiTests(unittest.TestCase):
         parser = IdCollector()
         parser.feed(html)
         self.assertNotIn("connect-button", parser.ids)
+        self.assertIn("reconnect-button", parser.ids)
         self.assertNotIn("events", parser.ids)
         self.assertIn("camera-state", parser.ids)
         self.assertIn("camera-overlay", parser.ids)
         self.assertNotIn("hidden", parser.attributes["camera-panel"])
         self.assertNotIn("min-width: 960px", css)
         self.assertIn("@media (max-width: 640px)", css)
+
+    def test_reconnect_button_is_immediately_left_of_start(self):
+        root = Path(__file__).resolve().parents[2]
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(
+            encoding="utf-8"
+        )
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertLess(html.index('id="reconnect-button"'), html.index('id="record-button"'))
+        self.assertIn("api('/ble/reconnect'", javascript)
+        self.assertIn("ui.ble.textContent = 'RECONNECTING'", javascript)
+        self.assertIn("ui.ble.textContent = 'RECONNECT FAILED'", javascript)
+        self.assertIn("event.type === 'receiver.status'", javascript)
+        self.assertIn('src="/static/app.js?v=20261005-4"', html)
 
     def test_waveform_draws_all_channels_in_five_second_window_with_marker_styles(self):
         from pathlib import Path
@@ -139,9 +156,29 @@ class StaticUiTests(unittest.TestCase):
         self.assertNotIn("waveform.channels.CH1", javascript)
         self.assertIn("CHANNEL_NAMES.map", javascript)
         self.assertIn("VISIBLE_WAVEFORM_SECONDS = 5", javascript)
+        self.assertIn("VISIBLE_WAVEFORM_POINTS = 1250", javascript)
         self.assertIn("setLineDash(marker.kind === 'stop'", javascript)
         self.assertIn("TIME (S)", javascript)
         self.assertIn("channelName", javascript)
+        self.assertIn("drawAcceleration(waveform.acceleration)", javascript)
+        self.assertIn("WAITING FOR ACC PACKETS", javascript)
+
+    def test_connection_and_exg_stream_have_separate_statuses(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(
+            encoding="utf-8"
+        )
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn('id="data-state"', html)
+        self.assertIn("receiver.protocol_ready ? 'STREAMING' : 'WAIT'", javascript)
+        self.assertIn("WAITING FOR TS01 EXG DATA", javascript)
+        self.assertIn("receiver.last_error", javascript)
+        self.assertIn("SIGNAL SATURATED", javascript)
 
     def test_waveform_has_four_live_channel_toggles(self):
         from pathlib import Path
@@ -160,7 +197,8 @@ class StaticUiTests(unittest.TestCase):
         for channel in range(1, 5):
             self.assertIn(f'id="channel-toggle-{channel}"', html)
             self.assertIn(f'id="waveform-{channel}"', html)
-        self.assertEqual(html.count('class="waveform-canvas"'), 4)
+        self.assertEqual(html.count('class="waveform-canvas"'), 5)
+        self.assertEqual(html.count('data-channel-index="'), 4)
         self.assertIn("data-waveform-channel", html)
         self.assertIn("querySelectorAll('[data-waveform-channel]')", javascript)
         self.assertIn("channels: selectedChannels", javascript)

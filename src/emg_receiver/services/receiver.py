@@ -8,14 +8,16 @@ from typing import Any
 
 import numpy as np
 
-from emg_receiver.core.models import ExgBatch
+from emg_receiver.core.models import AccBatch, ExgBatch
 from emg_receiver.core.protocol import (
+    AccDataFrame,
     DataFrame,
     NUSStreamParser,
     RX_UUID,
     SyncResponse,
     build_datetime_command,
     decode_data_frame,
+    decode_legacy_acc_frame,
 )
 from emg_receiver.core.time_sync import (
     AmbiguousTickGap,
@@ -122,6 +124,26 @@ class ReceiverService:
     async def disconnect(self) -> None:
         await self.connection.disconnect()
         await self.handle_disconnect("Disconnected by user")
+
+    async def reconnect(self) -> None:
+        """Restart the current BLE connection without restarting the web app."""
+        managed = self._runner is not None and not self._runner.done()
+        await self._cancel_warmup_sync()
+        await self._cancel_recording_sync()
+        self.waveform.reset()
+        self.status = ReceiverStatus(state="reconnecting")
+        self._publish_status()
+        self.bus.publish("waveform.snapshot", self.waveform.snapshot())
+        if managed:
+            self._stop_event.set()
+            await self.connection.disconnect()
+            assert self._runner is not None
+            await self._runner
+            self._runner = None
+            await self.start()
+            return
+        await self.connection.disconnect()
+        await self.connect()
 
     async def scan(self):
         return await self.connection.scan()
@@ -263,6 +285,21 @@ class ReceiverService:
             if isinstance(message, SyncResponse):
                 self.time_sync.handle_response(message)
                 continue
+            if isinstance(message, AccDataFrame):
+                try:
+                    batch = AccBatch(
+                        axes=decode_legacy_acc_frame(message.payload),
+                        received_perf_ns=message.received_perf_ns,
+                    )
+                except ValueError as error:
+                    self.status.last_error = str(error)
+                    self._publish_status()
+                    continue
+                self.waveform.append_acc(batch)
+                self.bus.publish("acc.samples", batch)
+                if self.bus.has_subscribers("waveform.snapshot"):
+                    self.bus.publish("waveform.snapshot", self.waveform.snapshot())
+                continue
             if not isinstance(message, DataFrame):
                 continue
             try:
@@ -301,6 +338,8 @@ class ReceiverService:
             self.status.sample_count += batch.sample_count
             self.waveform.append(batch)
             self.bus.publish("exg.samples", batch)
+            if self.bus.has_subscribers("waveform.snapshot"):
+                self.bus.publish("waveform.snapshot", self.waveform.snapshot())
             if self.sessions is not None and self.sessions.state == "recording":
                 try:
                     self.sessions.record_batch(batch)

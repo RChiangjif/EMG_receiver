@@ -37,3 +37,22 @@ class ExgBatch:
     @property
     def channel_count(self) -> int:
         return int(self.channels.shape[0])
+
+
+@dataclass(frozen=True)
+class AccBatch:
+    """One legacy firmware accelerometer packet (X/Y/Z, in sensor LSB)."""
+
+    axes: np.ndarray
+    received_perf_ns: int
+
+    def __post_init__(self) -> None:
+        axes = np.asarray(self.axes)
+        if axes.ndim != 2 or axes.shape[0] != 3 or axes.shape[1] == 0:
+            raise ValueError("ACC batch must contain three non-empty axes")
+        if self.received_perf_ns < 0:
+            raise ValueError("received_perf_ns must be non-negative")
+
+    @property
+    def sample_count(self) -> int:
+        return int(self.axes.shape[1])

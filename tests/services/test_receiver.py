@@ -4,6 +4,8 @@ import time
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
+
 from emg_receiver.core.protocol import RX_UUID, SyncResponse
 from emg_receiver.core.time_sync import SyncConfig, SyncObservation
 from emg_receiver.core.waveform import WaveformService
@@ -65,6 +67,13 @@ def ts01_frame(first_tick=1_000, last_tick=2_572, first_counter=1) -> bytes:
             offset = 20 + channel * 52 + sample * 4
             frame[offset + 3] = (first_counter - 1 + sample) % 250 + 1
     frame[228:230] = b"\xEF\xBE"
+    return bytes(frame)
+
+
+def acc_frame() -> bytes:
+    frame = bytearray(b"\xAD\xDE")
+    frame.extend(np.array([[1, 2, 3], [11, 12, 13], [21, 22, 23]], dtype="<i2").tobytes())
+    frame.extend(b"\xEF\xBE")
     return bytes(frame)
 
 
@@ -221,6 +230,26 @@ class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_acc_packet_updates_waveform_without_becoming_exg(self):
+        bus = EventBus()
+        acc_subscription = bus.subscribe("acc.samples", capacity=1)
+        waveform_subscription = bus.subscribe("waveform.snapshot", capacity=1)
+        waveform = WaveformService(apply_filter=False)
+        receiver = ReceiverService(
+            bus=bus,
+            waveform=waveform,
+            sync_config=SYNC_CONFIG,
+        )
+
+        receiver.handle_notification(None, acc_frame())
+        batch = await acc_subscription.get()
+        snapshot = await waveform_subscription.get()
+
+        self.assertEqual(batch.sample_count, 3)
+        self.assertEqual(snapshot["received_samples"], 0)
+        self.assertEqual(snapshot["acceleration"]["axes"]["X"], [1, 2, 3])
+        self.assertFalse(receiver.status.protocol_ready)
+
     async def test_initial_sync_continues_during_waveform_warmup(self):
         receiver = ReceiverService(
             bus=EventBus(),
@@ -329,6 +358,7 @@ class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_valid_packet_publishes_typed_batch_and_updates_waveform(self):
         bus = EventBus()
         subscription = bus.subscribe("exg.samples", capacity=1)
+        waveform_subscription = bus.subscribe("waveform.snapshot", capacity=1)
         waveform = WaveformService(
             sample_rate=13,
             window_seconds=1,
@@ -343,11 +373,13 @@ class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
 
         receiver.handle_notification(None, ts01_frame())
         received = await subscription.get()
+        waveform_snapshot = await waveform_subscription.get()
 
         self.assertEqual(received.sample_count, 13)
         self.assertEqual(int(received.sensor_ticks[0]), 1_000)
         self.assertEqual(int(received.sensor_ticks[-1]), 2_572)
         self.assertTrue(waveform.ready)
+        self.assertEqual(waveform_snapshot["received_samples"], 13)
         self.assertTrue(receiver.status.protocol_ready)
 
     async def test_counter_gap_is_rejected_without_publishing(self):

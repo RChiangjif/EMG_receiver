@@ -6,7 +6,10 @@ from threading import Lock
 import numpy as np
 from scipy.signal import butter, filtfilt
 
-from .models import ExgBatch
+from .models import AccBatch, ExgBatch
+
+
+ADC_FULL_SCALE_VOLTS = 4.5 / 24
 
 
 class WaveformService:
@@ -30,6 +33,12 @@ class WaveformService:
         self.apply_filter = apply_filter
         self.received_samples = 0
         self._buffers = {index: deque(maxlen=self.capacity) for index in range(4)}
+        self.acc_sample_rate = 50
+        self.acc_capacity = self.acc_sample_rate * window_seconds
+        self.acc_received_samples = 0
+        self._acc_buffers = {
+            index: deque(maxlen=self.acc_capacity) for index in range(3)
+        }
         self._markers: list[tuple[str, int]] = []
         self._lock = Lock()
 
@@ -41,25 +50,36 @@ class WaveformService:
         with self._lock:
             for values in self._buffers.values():
                 values.clear()
+            for values in self._acc_buffers.values():
+                values.clear()
             self.received_samples = 0
+            self.acc_received_samples = 0
             self._markers.clear()
 
     def set_channel_indices(self, channel_indices: tuple[int, ...]) -> None:
         self._validate_channel_indices(channel_indices)
         with self._lock:
-            changed = set(self.channel_indices) ^ set(channel_indices)
-            for index in changed:
-                self._buffers[index].clear()
             self.channel_indices = tuple(channel_indices)
 
     def append(self, batch: ExgBatch) -> None:
         with self._lock:
             previous_received = self.received_samples
-            for index in self.channel_indices:
+            # Channel selection controls display and recording only.  Keep all
+            # four rolling buffers live so toggling a channel cannot disturb
+            # the other plots and a re-enabled channel appears immediately.
+            for index in range(4):
                 self._buffers[index].extend(float(value) for value in batch.channels[index])
             self.received_samples += batch.sample_count
             if previous_received < self.capacity <= self.received_samples:
                 self._markers.append(("calibrated", self.capacity - 1))
+
+    def append_acc(self, batch: AccBatch) -> None:
+        with self._lock:
+            for index in range(3):
+                self._acc_buffers[index].extend(
+                    int(value) for value in batch.axes[index]
+                )
+            self.acc_received_samples += batch.sample_count
 
     def add_marker(self, kind: str) -> None:
         if not kind:
@@ -68,7 +88,7 @@ class WaveformService:
             sample_index = max(self.received_samples - 1, 0)
             self._markers.append((kind, sample_index))
 
-    def snapshot(self, max_points: int = 1000) -> dict:
+    def snapshot(self, max_points: int = 2500) -> dict:
         if max_points <= 1:
             raise ValueError("max_points must exceed one")
         with self._lock:
@@ -76,6 +96,11 @@ class WaveformService:
                 index: np.asarray(values, dtype=np.float64)
                 for index, values in self._buffers.items()
             }
+            acc_arrays = {
+                index: np.asarray(values, dtype=np.int16)
+                for index, values in self._acc_buffers.items()
+            }
+            acc_received = self.acc_received_samples
             received = self.received_samples
             markers = tuple(self._markers)
             enabled = self.channel_indices
@@ -87,6 +112,8 @@ class WaveformService:
                 "time_s": [],
                 "channels": {f"CH{index + 1}": [] for index in range(4)},
                 "markers": [],
+                "saturated_channels": [],
+                "acceleration": self._acc_snapshot(acc_arrays, acc_received),
             }
         processed = {
             index: self._display_values(values)
@@ -118,7 +145,44 @@ class WaveformService:
                 for kind, sample_index in markers
                 if first_sample <= sample_index <= latest_sample
             ],
+            "saturated_channels": [
+                f"CH{index + 1}"
+                for index in enabled
+                if self._is_saturated(arrays[index])
+            ],
+            "acceleration": self._acc_snapshot(acc_arrays, acc_received),
         }
+
+    def _acc_snapshot(
+        self, arrays: dict[int, np.ndarray], received: int
+    ) -> dict:
+        count = min(received, self.acc_capacity)
+        if count == 0:
+            return {
+                "available": False,
+                "received_samples": received,
+                "time_s": [],
+                "axes": {"X": [], "Y": [], "Z": []},
+            }
+        time_s = (
+            (np.arange(count, dtype=float) - (count - 1)) / self.acc_sample_rate
+        ).tolist()
+        return {
+            "available": True,
+            "received_samples": received,
+            "time_s": time_s,
+            "axes": {
+                name: arrays[index].astype(int).tolist()
+                for index, name in enumerate(("X", "Y", "Z"))
+            },
+        }
+
+    @staticmethod
+    def _is_saturated(values: np.ndarray) -> bool:
+        if len(values) < 2:
+            return False
+        at_rail = np.abs(values) >= ADC_FULL_SCALE_VOLTS * 0.999
+        return bool(np.count_nonzero(at_rail) / len(values) >= 0.95)
 
     def _display_values(self, values: np.ndarray) -> np.ndarray:
         if not self.apply_filter or len(values) < self.capacity:

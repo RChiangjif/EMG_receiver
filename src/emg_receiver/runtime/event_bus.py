@@ -100,6 +100,12 @@ class EventBus:
             else:
                 subscription._publish(value)
 
+    def has_subscribers(self, stream: str) -> bool:
+        return bool(
+            self._subscriptions.get(stream)
+            or (stream != "*" and self._subscriptions.get("*"))
+        )
+
     def _unsubscribe(self, subscription: Subscription) -> None:
         subscriptions = self._subscriptions.get(subscription.stream)
         if subscriptions is None:

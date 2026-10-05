@@ -167,6 +167,16 @@ def create_app(services: RuntimeServices) -> FastAPI:
         await services.receiver.disconnect()
         return {"ok": True}
 
+    @app.post("/api/v1/ble/reconnect")
+    async def reconnect():
+        if services.sessions.state != "idle":
+            raise HTTPException(status_code=409, detail="cannot reconnect while recording")
+        try:
+            await services.receiver.reconnect()
+        except Exception as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        return {"ok": True}
+
     @app.get("/api/v1/plugins")
     async def plugins():
         return [status.as_dict() for status in services.plugins.statuses()]

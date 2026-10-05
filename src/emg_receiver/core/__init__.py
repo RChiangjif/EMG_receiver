@@ -1,5 +1,5 @@
 """Acquisition-domain types and algorithms."""
 
-from .models import ExgBatch
+from .models import AccBatch, ExgBatch
 
-__all__ = ["ExgBatch"]
+__all__ = ["AccBatch", "ExgBatch"]

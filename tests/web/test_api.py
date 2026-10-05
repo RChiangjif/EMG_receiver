@@ -38,6 +38,7 @@ class FakeReceiver:
         )
         self.connected_target = None
         self.interruptions = []
+        self.reconnects = 0
 
     def readiness(self):
         return AcquisitionReadiness(True, True, True)
@@ -50,6 +51,9 @@ class FakeReceiver:
 
     async def disconnect(self):
         self.connected_target = None
+
+    async def reconnect(self):
+        self.reconnects += 1
 
     async def start_recording_sync(self):
         self.recording_sync = True
@@ -224,6 +228,18 @@ class ApiTests(unittest.TestCase):
         response = self.client.post("/api/v1/ble/connect", json={"target": "uuid"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.receiver.connected_target, "uuid")
+
+        response = self.client.post("/api/v1/ble/reconnect")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.receiver.reconnects, 1)
+
+    def test_reconnect_is_rejected_while_recording(self):
+        self.sessions.state = "recording"
+
+        response = self.client.post("/api/v1/ble/reconnect")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.receiver.reconnects, 0)
 
     def test_recording_locks_plugins_until_stop(self):
         started = self.client.post("/api/v1/sessions", json={})

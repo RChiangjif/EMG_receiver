@@ -99,3 +99,16 @@ whether the firmware latches each endpoint tick exactly at ADC DRDY, during SPI
 readout, or later.  Measuring that fixed acquisition offset requires the new
 firmware source or a shared electrical/optical event visible to both the EXG
 input and camera.
+
+## Legacy ACC compatibility
+
+The archived firmware defines ACC as three signed little-endian `int16`
+samples per axis at 50 Hz. In its combined mode, bytes 2–7 are X, 8–13 are Y,
+and 14–19 are Z inside the 232-byte frame. It also defines a 22-byte ACC-only
+frame containing the same 18-byte payload between `AD DE` and `EF BE`.
+
+The receiver accepts both legacy layouts for display. A `TS01` frame is never
+decoded as ACC: its bytes 2–19 contain the protocol version and sensor ticks,
+not accelerometer samples. Therefore the current timestamped firmware must send
+an additional legacy ACC-only notification (or define a new ACC message) for a
+live ACC graph while retaining `TS01` clock synchronization.

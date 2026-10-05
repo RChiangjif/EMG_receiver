@@ -2,6 +2,7 @@ import { PluginVisualizationHost } from '/static/plugin_visualizations.js';
 
 const ui = {
   ble: document.querySelector('#ble-state'),
+  data: document.querySelector('#data-state'),
   sync: document.querySelector('#sync-state'),
   session: document.querySelector('#session-state'),
   samples: document.querySelector('#sample-count'),
@@ -13,8 +14,11 @@ const ui = {
   cameraOverlay: document.querySelector('#camera-overlay'),
   cameraState: document.querySelector('#camera-state'),
   cameraPlaceholder: document.querySelector('#camera-placeholder'),
+  reconnect: document.querySelector('#reconnect-button'),
   record: document.querySelector('#record-button'),
   waveformCanvases: [...document.querySelectorAll('[data-waveform-channel]')],
+  accCanvas: document.querySelector('#acc-waveform'),
+  accState: document.querySelector('#acc-state'),
   channelToggles: [...document.querySelectorAll('[data-channel-index]')],
 };
 
@@ -28,8 +32,20 @@ let cameraStatus = null;
 let mediapipeStatus = null;
 let latestGesture = null;
 const VISIBLE_WAVEFORM_SECONDS = 5;
+const VISIBLE_WAVEFORM_POINTS = 1250;
 const CHANNEL_NAMES = ['CH1', 'CH2', 'CH3', 'CH4'];
 const CHANNEL_COLORS = ['#52d4a2', '#65a7ff', '#ffc857', '#d77dff'];
+const ACC_COLORS = ['#ff6b6b', '#00ffaa', '#4d96ff'];
+const BLE_LABELS = {
+  idle: 'IDLE',
+  connecting: 'CONNECTING',
+  reconnecting: 'RECONNECTING',
+  synchronizing: 'SYNCHRONIZING',
+  connected: 'CONNECTED',
+  disconnected: 'DISCONNECTED',
+  sync_error: 'SYNC ERROR',
+  stopped: 'STOPPED',
+};
 
 const HAND_CONNECTIONS = [
   [0, 1], [1, 2], [2, 3], [3, 4],
@@ -53,12 +69,26 @@ async function api(path, options = {}) {
 
 function render(next) {
   state = next;
-  ui.ble.textContent = next.receiver.state === 'connected' ? 'CONNECTED' : 'CONNECTING';
-  ui.sync.textContent = next.receiver.clock_ready ? 'LOCKED' : 'WAIT';
+  const receiver = next.receiver;
+  renderReceiverStatus(receiver, next.session.state);
   ui.session.textContent = next.session.state.toUpperCase();
   ui.samples.textContent = `${next.waveform.received_samples} SAMPLES`;
-  ui.warmup.textContent = next.waveform.ready ? 'WAVEFORM / TIME CALIBRATED' : 'COLLECTING 10 SECOND WARM-UP';
-  ui.warmup.classList.toggle('ready', next.waveform.ready);
+  const saturatedChannels = next.waveform.saturated_channels || [];
+  if (saturatedChannels.length) {
+    ui.warmup.textContent = `SIGNAL SATURATED · ${saturatedChannels.join(', ')} · CHECK ELECTRODES / ADC`;
+  } else if (next.waveform.ready) {
+    ui.warmup.textContent = 'WAVEFORM / TIME CALIBRATED';
+  } else if (receiver.state === 'connected' && !receiver.protocol_ready) {
+    ui.warmup.textContent = 'BLE CONNECTED · WAITING FOR TS01 EXG DATA';
+  } else if (receiver.last_error) {
+    ui.warmup.textContent = `NO EXG DATA · ${receiver.last_error}`;
+  } else if (next.waveform.received_samples > 0) {
+    ui.warmup.textContent = `COLLECTING 10 SECOND WARM-UP · ${next.waveform.received_samples} SAMPLES`;
+  } else {
+    ui.warmup.textContent = 'WAITING FOR EXG STREAM';
+  }
+  ui.warmup.classList.toggle('ready', next.waveform.ready && !saturatedChannels.length);
+  ui.warmup.classList.toggle('warning', saturatedChannels.length > 0);
   ui.record.textContent = next.session.state === 'recording' ? 'STOP' : 'START';
   ui.record.disabled = !next.waveform.ready || !next.receiver.clock_ready;
   const enabledChannels = new Set(next.settings?.channels || []);
@@ -69,6 +99,20 @@ function render(next) {
   renderPlugins(next.plugins, next.session.state !== 'idle');
   void pluginVisualizations.reconcile(next.plugins);
   drawWaveform(next.waveform);
+}
+
+function renderReceiverStatus(receiver, sessionState) {
+  ui.ble.textContent = BLE_LABELS[receiver.state] || receiver.state.toUpperCase();
+  ui.ble.classList.toggle(
+    'warning',
+    ['reconnecting', 'disconnected', 'sync_error'].includes(receiver.state),
+  );
+  ui.data.textContent = receiver.protocol_ready ? 'STREAMING' : 'WAIT';
+  ui.data.classList.toggle('warning', !receiver.protocol_ready);
+  ui.sync.textContent = receiver.clock_ready ? 'LOCKED' : 'WAIT';
+  ui.reconnect.textContent = receiver.state === 'reconnecting' ? 'RECONNECTING…' : 'RECONNECT';
+  ui.reconnect.disabled = sessionState !== 'idle'
+    || ['connecting', 'reconnecting', 'synchronizing'].includes(receiver.state);
 }
 
 function renderPlugins(plugins, locked) {
@@ -180,15 +224,13 @@ function drawHandOverlay(observation) {
 function drawWaveform(waveform) {
   const times = waveform.time_s || [];
   const hasTimeAxis = times.length >= 2;
-  const visibleStart = hasTimeAxis
-    ? Math.max(times[0], times[times.length - 1] - VISIBLE_WAVEFORM_SECONDS)
-    : -VISIBLE_WAVEFORM_SECONDS;
+  const visibleStart = -VISIBLE_WAVEFORM_SECONDS;
   const firstVisible = hasTimeAxis
     ? Math.max(0, times.findIndex((time) => time >= visibleStart))
     : 0;
   const visibleTimes = times.slice(firstVisible);
-  const first = hasTimeAxis ? visibleTimes[0] : -VISIBLE_WAVEFORM_SECONDS;
-  const last = hasTimeAxis ? visibleTimes[visibleTimes.length - 1] : 0;
+  const first = -VISIBLE_WAVEFORM_SECONDS;
+  const last = 0;
   CHANNEL_NAMES.map((channelName, channelIndex) => {
     const canvas = ui.waveformCanvases[channelIndex];
     const allValues = waveform.channels?.[channelName] || [];
@@ -204,9 +246,82 @@ function drawWaveform(waveform) {
       last,
       waveform.markers || [],
       CHANNEL_COLORS[channelIndex],
+      VISIBLE_WAVEFORM_POINTS,
     );
     return canvas;
   });
+  drawAcceleration(waveform.acceleration);
+}
+
+function drawAcceleration(acceleration = {}) {
+  const canvas = ui.accCanvas;
+  const times = acceleration.time_s || [];
+  const firstVisible = times.length >= 2
+    ? Math.max(0, times.findIndex((time) => time >= -VISIBLE_WAVEFORM_SECONDS))
+    : 0;
+  const visibleTimes = times.slice(firstVisible);
+  const axes = ['X', 'Y', 'Z'].map((name) => {
+    const values = acceleration.axes?.[name] || [];
+    return values.length === times.length
+      ? values.slice(firstVisible)
+      : values.slice(Math.max(0, values.length - visibleTimes.length));
+  });
+  ui.accState.textContent = acceleration.available
+    ? `${acceleration.received_samples} SAMPLES · X / Y / Z`
+    : 'WAITING FOR ACC PACKETS';
+
+  const ratio = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.floor(canvas.clientWidth * ratio));
+  const height = Math.max(1, Math.floor(canvas.clientHeight * ratio));
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const context = canvas.getContext('2d');
+  context.clearRect(0, 0, width, height);
+  const plotLeft = 48 * ratio;
+  const plotRight = width - 10 * ratio;
+  const plotTop = 6 * ratio;
+  const plotBottom = height - 25 * ratio;
+  const plotWidth = Math.max(1, plotRight - plotLeft);
+  const centerY = plotTop + (plotBottom - plotTop) / 2;
+  context.strokeStyle = '#222a32';
+  context.lineWidth = 1;
+  for (let step = 0; step <= 5; step += 1) {
+    const x = plotLeft + step * plotWidth / 5;
+    context.beginPath();
+    context.moveTo(x, plotTop);
+    context.lineTo(x, plotBottom);
+    context.stroke();
+    context.fillStyle = '#8d98a3';
+    context.font = `${10 * ratio}px ui-monospace, monospace`;
+    context.fillText((-VISIBLE_WAVEFORM_SECONDS + step).toFixed(1), x - 10 * ratio, height - 9 * ratio);
+  }
+  context.beginPath();
+  context.moveTo(plotLeft, centerY);
+  context.lineTo(plotRight, centerY);
+  context.stroke();
+  ['X', 'Y', 'Z'].forEach((name, index) => {
+    context.fillStyle = ACC_COLORS[index];
+    context.font = `700 ${11 * ratio}px ui-monospace, monospace`;
+    context.fillText(name, 7 * ratio, plotTop + (13 + index * 15) * ratio);
+    const values = axes[index];
+    if (values.length < 2) return;
+    context.strokeStyle = ACC_COLORS[index];
+    context.lineWidth = ratio;
+    context.beginPath();
+    const missing = Math.max(0, 250 - values.length);
+    values.forEach((value, valueIndex) => {
+      const x = plotLeft + (missing + valueIndex) * plotWidth / 249;
+      const amplitude = Math.max(1, (plotBottom - plotTop) / 2 - 6 * ratio);
+      const y = centerY - Math.max(-2000, Math.min(2000, value)) / 2000 * amplitude;
+      if (valueIndex === 0) context.moveTo(x, y); else context.lineTo(x, y);
+    });
+    context.stroke();
+  });
+  context.fillStyle = '#8d98a3';
+  context.font = `${10 * ratio}px ui-monospace, monospace`;
+  context.fillText('TIME (S)', plotRight - 50 * ratio, height - 9 * ratio);
 }
 
 function drawChannelWaveform(
@@ -218,6 +333,7 @@ function drawChannelWaveform(
   last,
   markers,
   color,
+  horizontalPoints,
 ) {
   const ratio = window.devicePixelRatio || 1;
   const width = Math.max(1, Math.floor(canvas.clientWidth * ratio));
@@ -258,11 +374,11 @@ function drawChannelWaveform(
     context.strokeStyle = color;
     context.lineWidth = ratio;
     context.beginPath();
-    const horizontalPoints = Math.max(visibleTimes.length, values.length, 2);
-    const missingLeadingPoints = Math.max(0, horizontalPoints - values.length);
+    const pointCount = Math.max(horizontalPoints, 2);
+    const missingLeadingPoints = Math.max(0, pointCount - values.length);
     values.forEach((value, index) => {
       const x = plotLeft
-        + (missingLeadingPoints + index) * plotWidth / (horizontalPoints - 1);
+        + (missingLeadingPoints + index) * plotWidth / (pointCount - 1);
       const amplitude = Math.max(1, (plotBottom - plotTop) / 2 - 6 * ratio);
       const y = centerY - value / 0.00045 * amplitude;
       if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
@@ -325,6 +441,28 @@ ui.channelToggles.forEach((toggle) => {
   toggle.addEventListener('change', updateChannelSelection);
 });
 
+ui.reconnect.addEventListener('click', async () => {
+  ui.reconnect.disabled = true;
+  ui.reconnect.textContent = 'RECONNECTING…';
+  ui.ble.textContent = 'RECONNECTING';
+  ui.ble.classList.add('warning');
+  ui.data.textContent = 'WAIT';
+  ui.sync.textContent = 'WAIT';
+  try {
+    await api('/ble/reconnect', { method: 'POST', body: '{}' });
+    render(await api('/state'));
+  } catch (error) {
+    console.error('RECONNECT:', error);
+    ui.reconnect.textContent = 'RETRY';
+    ui.reconnect.disabled = false;
+    ui.ble.textContent = 'RECONNECT FAILED';
+    ui.ble.classList.add('warning');
+    ui.warmup.textContent = `RECONNECT FAILED · ${error.message}`;
+    ui.warmup.classList.remove('ready');
+    ui.warmup.classList.add('warning');
+  }
+});
+
 ui.record.addEventListener('click', async () => {
   try {
     if (state.session.state === 'recording') {
@@ -353,6 +491,16 @@ function connectEvents() {
     pluginVisualizations.dispatch(event);
     if (event.type === 'state.snapshot') render(event.payload);
     else if (event.type === 'waveform.snapshot') drawWaveform(event.payload);
+    else if (event.type === 'receiver.status') {
+      if (state) {
+        state = { ...state, receiver: { ...state.receiver, ...event.payload } };
+        renderReceiverStatus(state.receiver, state.session.state);
+        if (['connecting', 'reconnecting', 'synchronizing'].includes(state.receiver.state)) {
+          ui.warmup.textContent = 'RECONNECTING · WAITING FOR EXG STREAM';
+          ui.warmup.classList.remove('ready');
+        }
+      }
+    }
     else if (event.type === 'camera.status') {
       cameraStatus = event.payload;
       if (state) renderCamera(state.plugins);

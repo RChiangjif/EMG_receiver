@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from emg_receiver.core.models import ExgBatch
+from emg_receiver.core.models import AccBatch, ExgBatch
 from emg_receiver.core.waveform import WaveformService
 
 
@@ -20,6 +20,80 @@ def batch(values: list[float], first_tick: int) -> ExgBatch:
 
 
 class WaveformServiceTests(unittest.TestCase):
+    def test_accelerometer_uses_independent_50_hz_rolling_window(self):
+        waveform = WaveformService(window_seconds=1, apply_filter=False)
+        waveform.append_acc(AccBatch(
+            axes=np.array([[1, 2, 3], [11, 12, 13], [21, 22, 23]]),
+            received_perf_ns=10,
+        ))
+
+        snapshot = waveform.snapshot()["acceleration"]
+
+        self.assertTrue(snapshot["available"])
+        self.assertEqual(snapshot["received_samples"], 3)
+        self.assertEqual(snapshot["time_s"], [-0.04, -0.02, 0.0])
+        self.assertEqual(snapshot["axes"]["X"], [1, 2, 3])
+        self.assertEqual(snapshot["axes"]["Y"], [11, 12, 13])
+        self.assertEqual(snapshot["axes"]["Z"], [21, 22, 23])
+
+    def test_disabling_one_channel_preserves_the_other_channel_buffers(self):
+        waveform = WaveformService(
+            sample_rate=4,
+            window_seconds=1,
+            channel_indices=(0, 1, 2, 3),
+            apply_filter=False,
+        )
+        waveform.append(ExgBatch(
+            sensor_ticks=np.arange(10, 14, dtype=np.uint64),
+            counters=np.arange(1, 5, dtype=np.uint8),
+            channels=np.array([
+                [1.0, 2.0, 3.0, 4.0],
+                [11.0, 12.0, 13.0, 14.0],
+                [21.0, 22.0, 23.0, 24.0],
+                [31.0, 32.0, 33.0, 34.0],
+            ]),
+            received_perf_ns=10,
+        ))
+
+        waveform.set_channel_indices((0, 1, 2))
+        snapshot = waveform.snapshot()
+
+        self.assertEqual(snapshot["channels"]["CH1"], [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(snapshot["channels"]["CH2"], [11.0, 12.0, 13.0, 14.0])
+        self.assertEqual(snapshot["channels"]["CH3"], [21.0, 22.0, 23.0, 24.0])
+        self.assertEqual(snapshot["channels"]["CH4"], [])
+
+        waveform.append(ExgBatch(
+            sensor_ticks=np.array([14], dtype=np.uint64),
+            counters=np.array([5], dtype=np.uint8),
+            channels=np.array([[5.0], [15.0], [25.0], [35.0]]),
+            received_perf_ns=14,
+        ))
+        waveform.set_channel_indices((0, 1, 2, 3))
+
+        self.assertEqual(waveform.snapshot()["channels"]["CH4"], [32.0, 33.0, 34.0, 35.0])
+
+    def test_reports_channels_stuck_at_adc_full_scale(self):
+        waveform = WaveformService(
+            sample_rate=4,
+            window_seconds=1,
+            channel_indices=(0, 1),
+            apply_filter=False,
+        )
+        waveform.append(ExgBatch(
+            sensor_ticks=np.arange(10, 14, dtype=np.uint64),
+            counters=np.arange(1, 5, dtype=np.uint8),
+            channels=np.array([
+                [-0.1875, -0.1875, -0.1875, -0.1875],
+                [0.0, 0.0001, -0.0001, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ]),
+            received_perf_ns=10,
+        ))
+
+        self.assertEqual(waveform.snapshot()["saturated_channels"], ["CH1"])
+
     def test_all_four_slots_remain_present_and_disabled_channels_stay_empty(self):
         waveform = WaveformService(
             sample_rate=4,
@@ -51,9 +125,9 @@ class WaveformServiceTests(unittest.TestCase):
 
         snapshot = waveform.snapshot()
         self.assertEqual(snapshot["channels"]["CH1"], [])
-        self.assertEqual(snapshot["channels"]["CH2"], [13.0, 14.0])
+        self.assertEqual(snapshot["channels"]["CH2"], [0.0, 0.0, 13.0, 14.0])
         self.assertEqual(snapshot["channels"]["CH3"], [])
-        self.assertEqual(snapshot["channels"]["CH4"], [33.0, 34.0])
+        self.assertEqual(snapshot["channels"]["CH4"], [0.0, 0.0, 33.0, 34.0])
 
     def test_all_channels_can_be_disabled(self):
         waveform = WaveformService(channel_indices=(), apply_filter=False)
@@ -166,6 +240,7 @@ class WaveformServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["received_samples"], 0)
         self.assertEqual(snapshot["channels"]["CH1"], [])
         self.assertEqual(snapshot["markers"], [])
+        self.assertFalse(snapshot["acceleration"]["available"])
 
 
 if __name__ == "__main__":

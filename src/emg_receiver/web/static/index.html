@@ -11,10 +11,12 @@
     <div><span class="eyebrow">RECEIVER</span><strong>EMG / EXG CONTROL</strong></div>
     <dl class="telemetry">
       <div><dt>BLE</dt><dd id="ble-state">IDLE</dd></div>
+      <div><dt>EXG DATA</dt><dd id="data-state">WAIT</dd></div>
       <div><dt>TIME SYNC</dt><dd id="sync-state">WAIT</dd></div>
       <div><dt>SESSION</dt><dd id="session-state">IDLE</dd></div>
     </dl>
     <div class="controls">
+      <button id="reconnect-button" type="button">RECONNECT</button>
       <button id="record-button" type="button" class="danger">START</button>
     </div>
   </header>
@@ -42,6 +44,10 @@
           <label><input id="channel-toggle-4" type="checkbox" data-channel-index="3"> CH4</label>
           <canvas id="waveform-4" class="waveform-canvas" data-waveform-channel="CH4" width="800" height="150" aria-label="CH4 waveform"></canvas>
         </article>
+        <article class="channel-chart acc-chart">
+          <label>ACC <span id="acc-state">WAITING FOR DATA</span></label>
+          <canvas id="acc-waveform" class="waveform-canvas" width="800" height="150" aria-label="ACC X Y Z waveform"></canvas>
+        </article>
       </div>
       <div id="plugin-visualizations" class="plugin-visualizations"></div>
       <div id="warmup" class="notice">WAITING FOR STREAM</div>
@@ -66,6 +72,6 @@
       </section>
     </aside>
   </main>
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=20261005-4"></script>
 </body>
 </html>

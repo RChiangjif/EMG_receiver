@@ -8,6 +8,7 @@ import numpy as np
 
 
 PACKET_LEN = 232
+LEGACY_ACC_PACKET_LEN = 22
 DATA_MAGIC = b"\xad\xde"
 DATA_VERSION = b"TS01"
 DATA_PREFIX = DATA_MAGIC + DATA_VERSION
@@ -21,6 +22,12 @@ TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 @dataclass(frozen=True)
 class DataFrame:
+    payload: bytes
+    received_perf_ns: int
+
+
+@dataclass(frozen=True)
+class AccDataFrame:
     payload: bytes
     received_perf_ns: int
 
@@ -97,6 +104,20 @@ def decode_data_frame(frame: bytes, gain: int = 24) -> DecodedPacket:
     return DecodedPacket(first_tick, last_tick, reference_counters, channels)
 
 
+def decode_legacy_acc_frame(frame: bytes) -> np.ndarray:
+    """Decode ACC from either legacy ACC-only or combined 232-byte packets."""
+    valid_acc_only = (
+        len(frame) == LEGACY_ACC_PACKET_LEN and frame[20:22] == DATA_TRAILER
+    )
+    valid_combined = (
+        len(frame) == PACKET_LEN
+        and (frame[228:230] == DATA_TRAILER or frame[230:232] == DATA_TRAILER)
+    )
+    if not frame.startswith(DATA_MAGIC) or not (valid_acc_only or valid_combined):
+        raise ValueError("invalid legacy ACC frame")
+    return np.frombuffer(frame[2:20], dtype="<i2").reshape(3, 3).copy()
+
+
 class NUSStreamParser:
     """Recover TS01 and SR01 messages across arbitrary notifications."""
 
@@ -108,9 +129,11 @@ class NUSStreamParser:
         self.buffer.clear()
         self.discarded_bytes = 0
 
-    def feed(self, data: bytes | bytearray, received_perf_ns: int) -> list[DataFrame | SyncResponse]:
+    def feed(
+        self, data: bytes | bytearray, received_perf_ns: int
+    ) -> list[DataFrame | AccDataFrame | SyncResponse]:
         self.buffer.extend(data)
-        messages: list[DataFrame | SyncResponse] = []
+        messages: list[DataFrame | AccDataFrame | SyncResponse] = []
         while self.buffer:
             if self.buffer.startswith(DATA_PREFIX):
                 if len(self.buffer) < PACKET_LEN:
@@ -119,6 +142,31 @@ class NUSStreamParser:
                 if valid_data_frame(frame):
                     del self.buffer[:PACKET_LEN]
                     messages.append(DataFrame(frame, received_perf_ns))
+                    continue
+                self._discard(1)
+                continue
+            if self.buffer.startswith(DATA_MAGIC):
+                # The original firmware can send an independent 22-byte ACC
+                # packet with the same AD DE head as EXG.  TS01 is checked
+                # above first, so its timestamp bytes are never read as ACC.
+                if len(self.buffer) < len(DATA_PREFIX):
+                    break
+                if len(self.buffer) < LEGACY_ACC_PACKET_LEN:
+                    break
+                frame = bytes(self.buffer[:LEGACY_ACC_PACKET_LEN])
+                if frame[20:22] == DATA_TRAILER:
+                    del self.buffer[:LEGACY_ACC_PACKET_LEN]
+                    messages.append(AccDataFrame(frame, received_perf_ns))
+                    continue
+                # In the legacy combined format byte 20 begins EXG, while the
+                # packet trailer is at byte 228.  Wait for the whole frame
+                # before deciding that an AD DE prefix was noise.
+                if len(self.buffer) < PACKET_LEN:
+                    break
+                frame = bytes(self.buffer[:PACKET_LEN])
+                if frame[228:230] == DATA_TRAILER or frame[230:232] == DATA_TRAILER:
+                    del self.buffer[:PACKET_LEN]
+                    messages.append(AccDataFrame(frame, received_perf_ns))
                     continue
                 self._discard(1)
                 continue
@@ -133,7 +181,7 @@ class NUSStreamParser:
             offsets = [
                 offset
                 for offset in (
-                    self.buffer.find(DATA_PREFIX, 1),
+                    self.buffer.find(DATA_MAGIC, 1),
                     self.buffer.find(SYNC_RESPONSE_PREFIX, 1),
                 )
                 if offset >= 0
@@ -142,7 +190,7 @@ class NUSStreamParser:
                 self._discard(min(offsets))
                 continue
             keep = 0
-            for signature in (DATA_PREFIX, SYNC_RESPONSE_PREFIX):
+            for signature in (DATA_MAGIC, SYNC_RESPONSE_PREFIX):
                 for length in range(1, min(len(signature), len(self.buffer)) + 1):
                     if self.buffer[-length:] == signature[:length]:
                         keep = max(keep, length)

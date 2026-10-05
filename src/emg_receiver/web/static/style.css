@@ -59,6 +59,7 @@ button.danger { border-color: #8f4545; }
 .telemetry div { min-width: 88px; border-left: 1px solid var(--line); padding-left: 10px; }
 .telemetry dt { margin-bottom: 6px; }
 .telemetry dd { margin: 0; font: 700 13px/1 ui-monospace, monospace; }
+.telemetry dd.warning { color: var(--danger); }
 .controls { display: flex; gap: 8px; }
 
 main {
@@ -96,6 +97,7 @@ aside { display: grid; gap: 12px; align-content: start; }
 .channel-chart input { accent-color: var(--signal); }
 .channel-chart label:has(input:checked) { color: var(--text); }
 .channel-chart label:has(input:disabled) { cursor: not-allowed; opacity: .6; }
+.acc-chart label span { margin-left: 8px; color: var(--muted); }
 .waveform-canvas {
   display: block;
   width: 100%;
@@ -180,6 +182,7 @@ aside { display: grid; gap: 12px; align-content: start; }
 
 .notice { border-top: 1px solid var(--line); padding: 10px 12px; }
 .notice.ready { color: var(--signal); }
+.notice.warning { color: var(--danger); }
 
 .plugin-list { display: grid; }
 .plugin { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: center; padding: 11px 12px; border-bottom: 1px solid var(--line); }
