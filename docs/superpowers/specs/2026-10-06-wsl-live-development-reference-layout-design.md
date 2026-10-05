@@ -32,9 +32,10 @@ its removal in commit `ce2f11c` and placed at `reference/exg_program/`. It remai
 tracked as a small, project-owned historical implementation. Its original contents
 are preserved rather than modernized.
 
-The superseded `exg_program2/` tree is not restored because the requested historical
-source is specifically `exg_program/`; its later concepts already exist in the
-maintained receiver and protocol documentation.
+The historical `exg_program2/` tree is also restored from the revision immediately
+before its removal in commit `1ae9ac2` and placed at `reference/exg_program2/`. It is
+tracked and preserved unchanged alongside `exg_program/`. Neither historical tree is
+installed as a package or included in active test discovery.
 
 ## Development runtime
 
@@ -143,6 +144,5 @@ configuration.
 
 - Running the receiver, Bluetooth, camera, or web application in Docker.
 - Building, flashing, modifying, or testing firmware.
-- Restoring `exg_program2/`.
 - Production process supervision or automatic startup when WSL/Windows starts.
 - Preserving a recording across an application code reload.
