@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   appendTimelineSample,
+  categoricalRuns,
   colorForLabel,
   createCategoricalTimeline,
   normalizePrediction,
@@ -12,17 +16,27 @@ class FakeContext {
   constructor() {
     this.clearCount = 0;
     this.fills = [];
+    this.strokes = [];
     this.fillStyle = '';
+    this.strokeStyle = '';
+    this.lineWidth = 1;
+    this.path = [];
   }
 
   clearRect() { this.clearCount += 1; }
   fillRect(x, y, width, height) {
     this.fills.push({ x, y, width, height, color: this.fillStyle });
   }
-  beginPath() {}
-  moveTo() {}
-  lineTo() {}
-  stroke() {}
+  beginPath() { this.path = []; }
+  moveTo(x, y) { this.path.push({ x, y }); }
+  lineTo(x, y) { this.path.push({ x, y }); }
+  stroke() {
+    this.strokes.push({
+      color: this.strokeStyle,
+      lineWidth: this.lineWidth,
+      path: [...this.path],
+    });
+  }
   fillText() {}
 }
 
@@ -59,15 +73,39 @@ class FakeElement {
 }
 
 class FakeDocument {
-  constructor() {
+  constructor(clock = null) {
     this.defaultView = {
       devicePixelRatio: 2,
       addEventListener() {},
       removeEventListener() {},
+      ...(clock ? {
+        requestAnimationFrame: (callback) => clock.request(callback),
+        cancelAnimationFrame: (id) => clock.cancel(id),
+      } : {}),
     };
   }
 
   createElement(tagName) { return new FakeElement(tagName, this); }
+}
+
+function fakeAnimationClock() {
+  let nextId = 1;
+  const callbacks = new Map();
+  return {
+    callbacks,
+    request(callback) {
+      const id = nextId;
+      nextId += 1;
+      callbacks.set(id, callback);
+      return id;
+    },
+    cancel(id) { callbacks.delete(id); },
+    step(timestamp) {
+      const pending = [...callbacks.values()];
+      callbacks.clear();
+      pending.forEach((callback) => callback(timestamp));
+    },
+  };
 }
 
 function findByClass(root, className) {
@@ -125,6 +163,18 @@ test('uses legacy hand-state colors and stable colors for arbitrary gestures', (
   assert.notEqual(colorForLabel('thumb up'), colorForLabel('victory'));
 });
 
+test('merges adjacent equal labels into categorical runs', () => {
+  assert.deepEqual(categoricalRuns([
+    { timestampMs: 100, label: 'open' },
+    { timestampMs: 150, label: 'OPEN' },
+    { timestampMs: 200, label: 'fist' },
+    { timestampMs: 250, label: 'FIST' },
+  ]), [
+    { label: 'OPEN', firstTimestampMs: 100, lastTimestampMs: 150 },
+    { label: 'FIST', firstTimestampMs: 200, lastTimestampMs: 250 },
+  ]);
+});
+
 test('renders current prediction categorical bands and one legend entry per label', () => {
   const document = new FakeDocument();
   const root = new FakeElement('article', document);
@@ -133,6 +183,7 @@ test('renders current prediction categorical bands and one legend entry per labe
     root,
     title: 'HAND STATE',
     palette: { PAPER: '#4D96FF', STONE: '#FF9F43' },
+    nowMs: () => 5_000,
   });
 
   chart.update({ timestampMs: 0, label: 'PAPER', confidence: 0.75 });
@@ -152,6 +203,244 @@ test('renders current prediction categorical bands and one legend entry per labe
   assert.ok(bands.some((item) => item.color === '#4D96FF'));
   assert.ok(bands.some((item) => item.color === '#FF9F43'));
   assert.ok(bands.every((item) => Number.isFinite(item.x) && item.width >= 0));
+});
+
+test('draws merged color bands on contiguous integer pixel boundaries', () => {
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const chart = createCategoricalTimeline({
+    root,
+    title: 'GESTURE',
+    nowMs: () => 5_000,
+  });
+
+  chart.update({ timestampMs: 0, label: 'OPEN', confidence: 0.8 });
+  chart.update({ timestampMs: 50, label: 'OPEN', confidence: 0.8 });
+  chart.update({ timestampMs: 100, label: 'FIST', confidence: 0.9 });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  const latestDraw = canvas.context.fills.slice(-3);
+  const bands = latestDraw.filter((item) => item.color !== '#151a20');
+  assert.equal(bands.length, 2);
+  assert.ok(bands.every((item) => Number.isInteger(item.x) && Number.isInteger(item.width)));
+  assert.equal(bands[0].x + bands[0].width, bands[1].x);
+});
+
+test('uses the shared epoch clock as the right edge of every timeline', () => {
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const chart = createCategoricalTimeline({
+    root,
+    title: 'BODY STATE',
+    nowMs: () => 6_000,
+  });
+
+  chart.update({ timestampMs: 1_000, label: 'STANDING', confidence: null });
+  chart.update({ timestampMs: 5_000, label: 'SITTING', confidence: null });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  const bands = canvas.context.fills.slice(-3)
+    .filter((item) => item.color !== '#151a20');
+  assert.equal(bands[0].x, 24);
+  assert.equal(bands[0].x + bands[0].width, 786);
+  assert.ok(bands.at(-1).x + bands.at(-1).width < 976);
+});
+
+test('does not extend a delayed observation through the current epoch edge', () => {
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const chart = createCategoricalTimeline({
+    root,
+    title: 'BODY STATE',
+    nowMs: () => 6_000,
+  });
+
+  chart.update({ timestampMs: 3_000, label: 'SITTING', confidence: null });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  const band = canvas.context.fills.at(-1);
+  assert.ok(band.x + band.width < 976);
+});
+
+test('advances categorical source-time positions between model events and cancels on destroy', () => {
+  const clock = fakeAnimationClock();
+  let epochMs = 5_000;
+  const document = new FakeDocument(clock);
+  const root = new FakeElement('article', document);
+  const chart = createCategoricalTimeline({
+    root,
+    title: 'BODY STATE',
+    nowMs: () => epochMs,
+  });
+  chart.update({ timestampMs: 5_000, label: 'STANDING', confidence: null });
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  const initialX = canvas.context.fills.at(-1).x;
+
+  epochMs = 6_000;
+  clock.step(16);
+  const advancedX = canvas.context.fills.at(-1).x;
+
+  assert.ok(advancedX < initialX);
+  assert.equal(clock.callbacks.size, 1);
+  chart.destroy();
+  assert.equal(clock.callbacks.size, 0);
+});
+
+test('draws the recording start as a solid red line on the five-second timeline', () => {
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const chart = createCategoricalTimeline({
+    root,
+    title: 'GESTURE',
+    nowMs: () => 5_000,
+  });
+
+  assert.equal(typeof chart.markRecordingStart, 'function');
+  chart.markRecordingStart(2_500);
+  chart.update({ timestampMs: 0, label: 'OPEN', confidence: 0.8 });
+  chart.update({ timestampMs: 5_000, label: 'FIST', confidence: 0.9 });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  const redLines = canvas.context.strokes.filter((stroke) => stroke.color === '#ff5c5c');
+  assert.deepEqual(redLines.at(-1), {
+    color: '#ff5c5c',
+    lineWidth: 4,
+    path: [{ x: 500, y: 20 }, { x: 500, y: 136 }],
+  });
+});
+
+test('MediaPipe visualization maps the recording event onto its chart timeline', async () => {
+  const testDirectory = dirname(fileURLToPath(import.meta.url));
+  const repository = resolve(testDirectory, '../..');
+  const chartUrl = pathToFileURL(
+    resolve(repository, 'src/emg_receiver/web/static/plugin_chart.js'),
+  ).href;
+  const frontendPath = resolve(
+    repository,
+    'src/emg_receiver/plugins/builtin/mediapipe_gesture/frontend.js',
+  );
+  const browserSource = await readFile(frontendPath, 'utf8');
+  const executableSource = browserSource.replace(
+    "'/static/plugin_chart.js?v=20261006-3'",
+    JSON.stringify(chartUrl),
+  );
+  const frontend = await import(
+    `data:text/javascript;base64,${Buffer.from(executableSource).toString('base64')}`
+  );
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const visualization = frontend.createVisualization({
+    root,
+    plugin: { name: 'Camera MediaPipe' },
+  });
+  const nowNs = Date.now() * 1_000_000;
+
+  visualization.onEvent({
+    type: 'session.recording',
+    payload: { started_epoch_ns: nowNs - 2_500_000_000 },
+  });
+  visualization.onEvent({
+    type: 'plugin.result.mediapipe_gesture',
+    timestamp_ns: nowNs,
+    payload: { hand_detected: true, gesture: 'FIST', confidence: 0.9 },
+  });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  assert.ok(canvas.context.strokes.some((stroke) => stroke.color === '#ff5c5c'));
+});
+
+test('body-state visualization shows legacy sitting and standing colors', async () => {
+  const testDirectory = dirname(fileURLToPath(import.meta.url));
+  const repository = resolve(testDirectory, '../..');
+  const chartUrl = pathToFileURL(
+    resolve(repository, 'src/emg_receiver/web/static/plugin_chart.js'),
+  ).href;
+  const frontendPath = resolve(
+    repository,
+    'src/emg_receiver/plugins/builtin/mediapipe_body_state/frontend.js',
+  );
+  const browserSource = await readFile(frontendPath, 'utf8');
+  assert.doesNotMatch(browserSource, /PREPARE|SEAT_OFF|RISING/);
+  const executableSource = browserSource.replace(
+    "'/static/plugin_chart.js?v=20261006-3'",
+    JSON.stringify(chartUrl),
+  );
+  const frontend = await import(
+    `data:text/javascript;base64,${Buffer.from(executableSource).toString('base64')}`
+  );
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const visualization = frontend.createVisualization({
+    root,
+    plugin: { name: 'Body State' },
+  });
+
+  const nowNs = Date.now() * 1_000_000;
+  const states = [
+    ['SITTING', '#4D6BFF'],
+    ['STANDING', '#FF6B4A'],
+  ];
+  states.forEach(([state], index) => {
+    visualization.onEvent({
+      type: 'plugin.result.mediapipe_body_state',
+      timestamp_ns: 1,
+      payload: {
+        timestamp_ns: nowNs - (states.length - 1 - index) * 1_000_000_000,
+        state,
+        pose_detected: true,
+      },
+    });
+  });
+
+  assert.equal(findByClass(root, 'plugin-chart-current').textContent, 'STANDING');
+  const legend = findByClass(root, 'plugin-chart-legend');
+  assert.deepEqual(
+    legend.children.map((entry) => [
+      entry.children[1].textContent,
+      entry.children[0].style.backgroundColor,
+    ]),
+    states,
+  );
+});
+
+test('EXG hand-state visualization shares the recording epoch marker', async () => {
+  const testDirectory = dirname(fileURLToPath(import.meta.url));
+  const repository = resolve(testDirectory, '../..');
+  const chartUrl = pathToFileURL(
+    resolve(repository, 'src/emg_receiver/web/static/plugin_chart.js'),
+  ).href;
+  const frontendPath = resolve(
+    repository,
+    'src/emg_receiver/plugins/builtin/emg_hand_state/frontend.js',
+  );
+  const browserSource = await readFile(frontendPath, 'utf8');
+  const executableSource = browserSource.replace(
+    "'/static/plugin_chart.js?v=20261006-3'",
+    JSON.stringify(chartUrl),
+  );
+  const frontend = await import(
+    `data:text/javascript;base64,${Buffer.from(executableSource).toString('base64')}`
+  );
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const visualization = frontend.createVisualization({
+    root,
+    plugin: { name: 'EXG Paper / Stone' },
+  });
+  const nowNs = Date.now() * 1_000_000;
+
+  visualization.onEvent({
+    type: 'session.recording',
+    payload: { started_epoch_ns: nowNs - 2_500_000_000 },
+  });
+  visualization.onEvent({
+    type: 'plugin.result.emg_hand_state',
+    timestamp_ns: 1,
+    payload: { timestamp_ns: nowNs, state: 'stone', confidence: 0.9 },
+  });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  assert.ok(canvas.context.strokes.some((stroke) => stroke.color === '#ff5c5c'));
 });
 
 test('keeps summary on the newest retained sample when an expired event arrives late', () => {

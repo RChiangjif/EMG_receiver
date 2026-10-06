@@ -23,6 +23,8 @@ class TimeSyncRuntime:
         self.tick_unwrapper = tick_unwrapper or TickUnwrapper(config.sensor_tick_hz)
         self.observations: list[SyncObservation] = []
         self.ready = False
+        self.attempt_count = 0
+        self.success_count = 0
         self._next_sync_id = 0
         self._pending: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
         self._burst_lock = asyncio.Lock()
@@ -34,6 +36,8 @@ class TimeSyncRuntime:
         self._pending.clear()
         self.observations = []
         self.ready = False
+        self.attempt_count = 0
+        self.success_count = 0
         self.tick_unwrapper = tick_unwrapper or TickUnwrapper(self.config.sensor_tick_hz)
 
     def handle_response(self, response: SyncResponse) -> bool:
@@ -75,16 +79,22 @@ class TimeSyncRuntime:
         completed = []
         async with self._burst_lock:
             for index in range(count):
+                self.attempt_count += 1
                 try:
-                    completed.append(await self.exchange(client, burst_id))
-                except (asyncio.TimeoutError, AmbiguousTickGap, OSError):
+                    observation = await self.exchange(client, burst_id)
+                    completed.append(observation)
+                    self.success_count += 1
+                except (asyncio.TimeoutError, AmbiguousTickGap, OSError, ValueError):
                     pass
                 if index + 1 < count:
                     await asyncio.sleep(self.config.exchange_interval_ms / 1000)
         self.observations.extend(completed)
         try:
             fitted = self.fit()
-            self.ready = fitted.accepted_count >= self.config.minimum_initial_accepted
+            # One valid exchange already supplies an offset at the nominal tick
+            # rate. More exchanges improve the fit, but are never a prerequisite
+            # for receiving or recording the signal.
+            self.ready = fitted.accepted_count > 0
         except ValueError:
             self.ready = False
         return completed

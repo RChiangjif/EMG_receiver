@@ -1,7 +1,6 @@
 sensor_tick_hz: 32768
 initial_exchanges: 24
 exchange_interval_ms: 50
-minimum_initial_accepted: 6
 background_interval_s: 5
 background_exchanges: 3
 final_exchanges: 10

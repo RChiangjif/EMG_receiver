@@ -1,5 +1,5 @@
 id: mediapipe_gesture
-name: MediaPipe Gesture
+name: Hand Gesture (MediaPipe)
 version: 1.0.0
 dependencies: [camera]
 consumes: [camera.frames]

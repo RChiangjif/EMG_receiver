@@ -4,7 +4,6 @@ import asyncio
 import csv
 import os
 from pathlib import Path
-import time
 
 from emg_receiver.plugins.base import PluginContext
 from .streaming import StreamingClassifier
@@ -35,7 +34,7 @@ class EmgHandStatePlugin:
             )
             self._model = HandStateModel.load(model_path)
         self._classifier = StreamingClassifier(self._model)
-        self._subscription = context.subscribe("exg.samples", capacity=8)
+        self._subscription = context.subscribe("waveform.exg", capacity=8)
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
@@ -58,7 +57,7 @@ class EmgHandStatePlugin:
         self._output_file = self._output_temp.open("w", newline="", encoding="utf-8")
         self._writer = csv.writer(self._output_file)
         self._writer.writerow([
-            "host_timestamp_ns", "sensor_tick", "state", "confidence",
+            "timestamp_ns", "sensor_tick", "state", "confidence",
             "paper_probability", "stone_probability",
         ])
 
@@ -83,9 +82,10 @@ class EmgHandStatePlugin:
             if self._context is not None:
                 self._context.report_error(error)
 
-    def process_batch(self, batch) -> list[dict]:
+    def process_batch(self, indexed) -> list[dict]:
         if self._classifier is None or self._context is None:
             raise RuntimeError("EXG hand-state plugin is not started")
+        batch = indexed.batch
         first_counter = int(batch.counters[0])
         if self._last_counter is not None and first_counter != self._last_counter % 250 + 1:
             self._classifier.reset()
@@ -98,7 +98,9 @@ class EmgHandStatePlugin:
             if prediction is None:
                 continue
             result = {
-                "host_timestamp_ns": time.time_ns(),
+                "timestamp_ns": (
+                    indexed.first_timestamp_ns + index * 1_000_000_000 // 250
+                ),
                 "sensor_tick": int(batch.sensor_ticks[index]),
                 "state": prediction.state,
                 "confidence": prediction.confidence,
@@ -108,7 +110,7 @@ class EmgHandStatePlugin:
             self._context.publish("plugin.result.emg_hand_state", result)
             if self._writer is not None:
                 self._writer.writerow([
-                    result["host_timestamp_ns"],
+                    result["timestamp_ns"],
                     result["sensor_tick"],
                     result["state"],
                     result["confidence"],

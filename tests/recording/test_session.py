@@ -25,11 +25,13 @@ class FakeRecordingPlugin:
         self.fail_stop = fail_stop
         self.started = False
         self.stopped = False
+        self.recording_active_on_start = None
 
-    async def on_session_start(self, _session):
+    async def on_session_start(self, session):
         if self.fail_start:
             raise RuntimeError("camera writer failed")
         self.started = True
+        self.recording_active_on_start = session.recording_active
 
     async def on_session_stop(self, _session):
         self.stopped = True
@@ -69,7 +71,30 @@ READY = AcquisitionReadiness(protocol=True, clock=True, waveform=True)
 
 
 class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_idle_channel_selection_controls_csv_columns_and_can_be_empty(self):
+    async def test_plugins_are_armed_before_shared_recording_window_opens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = FakeRecordingPlugin()
+            manager = SessionManager(directory)
+
+            session = await manager.start(
+                READY,
+                participants=((manifest("camera"), plugin),),
+            )
+
+            self.assertFalse(plugin.recording_active_on_start)
+            self.assertTrue(session.recording_active)
+            self.assertIsNotNone(session.recording_started_perf_ns)
+
+            manager.close_recording_window()
+            self.assertFalse(session.recording_active)
+            self.assertIsNotNone(session.recording_stopped_perf_ns)
+            self.assertEqual(manager.state, "stopping")
+
+            await manager.stop(
+                clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
+            )
+
+    async def test_recording_csv_always_contains_all_four_channels(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = SessionManager(directory, channel_indices=(0,))
             manager.set_channel_indices((1, 3))
@@ -82,8 +107,17 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
                 rows = list(csv.reader(source))
             self.assertEqual(
                 rows[0],
-                ["timestamp_ns", "sensor_tick", "counter", "CH2", "CH4"],
+                [
+                    "timestamp_ns",
+                    "sensor_tick",
+                    "counter",
+                    "CH1",
+                    "CH2",
+                    "CH3",
+                    "CH4",
+                ],
             )
+            self.assertEqual(rows[1][3:], ["0.1", "1.1", "2.1", "3.1"])
 
             manager.set_channel_indices(())
             empty_session = await manager.start(READY)
@@ -95,7 +129,18 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
                 newline=""
             ) as source:
                 header = next(csv.reader(source))
-            self.assertEqual(header, ["timestamp_ns", "sensor_tick", "counter"])
+            self.assertEqual(
+                header,
+                [
+                    "timestamp_ns",
+                    "sensor_tick",
+                    "counter",
+                    "CH1",
+                    "CH2",
+                    "CH3",
+                    "CH4",
+                ],
+            )
 
     async def test_channel_selection_is_locked_during_recording(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -109,14 +154,17 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
                 clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
             )
 
-    async def test_start_requires_protocol_clock_and_waveform_readiness(self):
+    async def test_start_allows_packet_clock_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             manager = SessionManager(directory)
-            with self.assertRaisesRegex(SessionStateError, "clock"):
-                await manager.start(
-                    AcquisitionReadiness(protocol=True, clock=False, waveform=True)
-                )
-            self.assertEqual(list(Path(directory).iterdir()), [])
+            session = await manager.start(
+                AcquisitionReadiness(protocol=True, clock=False, waveform=True)
+            )
+            self.assertEqual(manager.state, "recording")
+            await manager.stop(
+                clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
+            )
+            self.assertTrue(session.directory.exists())
 
     async def test_session_ids_are_unique_for_the_same_start_time(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,7 +214,18 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
 
             with (session.directory / "exg" / "samples.csv").open(newline="") as source:
                 rows = list(csv.reader(source))
-            self.assertEqual(rows[0], ["timestamp_ns", "sensor_tick", "counter", "CH1", "CH3"])
+            self.assertEqual(
+                rows[0],
+                [
+                    "timestamp_ns",
+                    "sensor_tick",
+                    "counter",
+                    "CH1",
+                    "CH2",
+                    "CH3",
+                    "CH4",
+                ],
+            )
             self.assertEqual(rows[1][:3], ["1000000000", "1000", "1"])
             self.assertEqual(rows[2][:3], ["1001000000", "1100", "2"])
             sync = json.loads((session.directory / "exg" / "time_sync.json").read_text())

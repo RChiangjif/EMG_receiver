@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from enum import Enum
 import threading
 from typing import Any
@@ -22,10 +23,12 @@ class Subscription:
         stream: str,
         capacity: int,
         loss_policy: LossPolicy,
+        excluded_streams: Collection[str] = (),
     ) -> None:
         self._bus = bus
         self.stream = stream
         self.loss_policy = loss_policy
+        self.excluded_streams = frozenset(excluded_streams)
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=capacity)
         try:
             self._loop = asyncio.get_running_loop()
@@ -81,12 +84,21 @@ class EventBus:
         stream: str,
         capacity: int = 1,
         loss_policy: LossPolicy = LossPolicy.DROP_OLDEST,
+        excluded_streams: Collection[str] = (),
     ) -> Subscription:
         if not stream.strip():
             raise ValueError("stream name is required")
         if capacity <= 0:
             raise ValueError("capacity must be positive")
-        subscription = Subscription(self, stream, capacity, loss_policy)
+        if stream != "*" and excluded_streams:
+            raise ValueError("excluded streams are supported only for wildcard subscriptions")
+        subscription = Subscription(
+            self,
+            stream,
+            capacity,
+            loss_policy,
+            excluded_streams,
+        )
         self._subscriptions.setdefault(stream, set()).add(subscription)
         return subscription
 
@@ -96,6 +108,8 @@ class EventBus:
             subscriptions.update(self._subscriptions.get("*", ()))
         for subscription in tuple(subscriptions):
             if subscription.stream == "*":
+                if stream in subscription.excluded_streams:
+                    continue
                 subscription._publish((stream, value))
             else:
                 subscription._publish(value)

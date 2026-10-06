@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
 from pathlib import Path
+import secrets
 import threading
 import webbrowser
 
@@ -20,6 +23,7 @@ from emg_receiver.services.receiver import ReceiverService
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
+DEV_CONFIG_ENV = "EMG_RECEIVER_DEV_CONFIG"
 
 
 def build_services(
@@ -38,7 +42,12 @@ def build_services(
         settings["device_name"] = device_name
     settings["sessions_directory"] = str(sessions_directory)
     channels = tuple(settings["channels"])
-    waveform = WaveformService(channel_indices=channels)
+    waveform_filter = settings["waveform_filter"]
+    waveform = WaveformService(
+        channel_indices=channels,
+        filter_low_hz=waveform_filter["low_hz"],
+        filter_high_hz=waveform_filter["high_hz"],
+    )
     sessions = SessionManager(sessions_directory, channel_indices=channels)
     plugins = PluginManager(
         PACKAGE_ROOT / "plugins" / "builtin",
@@ -72,6 +81,7 @@ def parser() -> argparse.ArgumentParser:
     serve = subcommands.add_parser("serve", help="start the localhost dashboard")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--open", action="store_true", dest="open_browser")
+    serve.add_argument("--reload", action="store_true")
     serve.add_argument("--no-auto-connect", action="store_true")
     serve.add_argument("--device-name")
     serve.add_argument("--sessions-dir", type=Path, default=Path.cwd() / "sessions")
@@ -99,6 +109,47 @@ def parser() -> argparse.ArgumentParser:
     return command
 
 
+def _reload_configuration() -> dict[str, object]:
+    encoded = os.environ.get(DEV_CONFIG_ENV)
+    if not encoded:
+        raise RuntimeError("reload configuration is missing")
+    try:
+        configuration = json.loads(encoded)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("reload configuration is invalid") from error
+    required = {
+        "sessions_directory": str,
+        "config_path": str,
+        "auto_connect": bool,
+    }
+    if not isinstance(configuration, dict) or any(
+        not isinstance(configuration.get(key), expected_type)
+        for key, expected_type in required.items()
+    ):
+        raise RuntimeError("reload configuration is invalid")
+    if any(
+        not Path(configuration[key]).is_absolute()
+        for key in ("sessions_directory", "config_path")
+    ):
+        raise RuntimeError("reload configuration paths must be absolute")
+    device_name = configuration.get("device_name")
+    if device_name is not None and not isinstance(device_name, str):
+        raise RuntimeError("reload configuration is invalid")
+    return configuration
+
+
+def create_reload_app():
+    configuration = _reload_configuration()
+    services = build_services(
+        sessions_directory=Path(configuration["sessions_directory"]),
+        device_name=configuration.get("device_name"),
+        auto_connect=configuration["auto_connect"],
+        config_path=Path(configuration["config_path"]),
+    )
+    services.reload_token = secrets.token_urlsafe(18)
+    return create_app(services)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.command == "diagnose-time-sync":
@@ -124,18 +175,38 @@ def main(argv: list[str] | None = None) -> int:
         return run_training(args)
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be in 1..65535")
-    services = build_services(
-        sessions_directory=args.sessions_dir.expanduser().resolve(),
-        device_name=args.device_name,
-        auto_connect=not args.no_auto_connect,
-        config_path=args.config.expanduser().resolve(),
-    )
+    sessions_directory = args.sessions_dir.expanduser().resolve()
+    config_path = args.config.expanduser().resolve()
     if args.open_browser:
         threading.Timer(
             0.7,
             webbrowser.open,
             args=(f"http://127.0.0.1:{args.port}",),
         ).start()
+    if args.reload:
+        os.environ[DEV_CONFIG_ENV] = json.dumps({
+            "sessions_directory": str(sessions_directory),
+            "config_path": str(config_path),
+            "device_name": args.device_name,
+            "auto_connect": not args.no_auto_connect,
+        })
+        uvicorn.run(
+            "emg_receiver.cli:create_reload_app",
+            factory=True,
+            host="127.0.0.1",
+            port=args.port,
+            reload=True,
+            reload_dirs=[str(PACKAGE_ROOT)],
+            reload_includes=["*.py", "*.html", "*.css", "*.js", "*.yaml"],
+            timeout_graceful_shutdown=2,
+        )
+        return 0
+    services = build_services(
+        sessions_directory=sessions_directory,
+        device_name=args.device_name,
+        auto_connect=not args.no_auto_connect,
+        config_path=config_path,
+    )
     uvicorn.run(create_app(services), host="127.0.0.1", port=args.port)
     return 0
 

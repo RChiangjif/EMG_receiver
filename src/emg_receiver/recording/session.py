@@ -35,7 +35,6 @@ class AcquisitionReadiness:
             name
             for name, ready in (
                 ("protocol", self.protocol),
-                ("clock", self.clock),
                 ("waveform", self.waveform),
             )
             if not ready
@@ -52,6 +51,10 @@ class SessionContext:
     started_time: str
     settings: dict[str, Any]
     plugins: tuple[PluginManifest, ...]
+    recording_active: bool = False
+    recording_started_perf_ns: int | None = None
+    recording_stopped_perf_ns: int | None = None
+    stopped_epoch_ns: int | None = None
     warnings: list[dict[str, Any]] = field(default_factory=list)
     failure_reason: str | None = None
 
@@ -132,7 +135,7 @@ class SessionManager:
             self._raw_writer = csv.writer(self._raw_file)
             self._raw_writer.writerow(
                 ["sensor_tick", "counter"]
-                + [f"CH{index + 1}" for index in self.channel_indices]
+                + [f"CH{index + 1}" for index in range(4)]
             )
             self._queue = asyncio.Queue(maxsize=self.writer_queue_capacity)
             self._writer_task = asyncio.create_task(self._writer_loop())
@@ -140,6 +143,15 @@ class SessionManager:
             for manifest, plugin in participant_tuple:
                 await plugin.on_session_start(context)
                 self._started_participants.append((manifest, plugin))
+            # Commit one shared, event-loop-atomic recording boundary only after
+            # every participant is armed. Camera recording and EXG ingestion
+            # both become active at this transition.
+            context.recording_started_perf_ns = time.perf_counter_ns()
+            context.started_epoch_ns = time.time_ns()
+            context.started_time = datetime.now().astimezone().isoformat(
+                timespec="milliseconds"
+            )
+            context.recording_active = True
             self.state = "recording"
             self._write_manifest("recording")
             self._write_event("session.recording", "session", {})
@@ -174,6 +186,18 @@ class SessionManager:
             observations=tuple(observations),
         )
 
+    def close_recording_window(self) -> SessionContext:
+        """Atomically close the shared camera/EXG recording window."""
+        if self.active is None or self.state not in {"recording", "failed", "stopping"}:
+            raise SessionStateError("no active session to stop")
+        context = self.active
+        if context.recording_stopped_perf_ns is None:
+            context.recording_stopped_perf_ns = time.perf_counter_ns()
+            context.stopped_epoch_ns = time.time_ns()
+        context.recording_active = False
+        self.state = "stopping"
+        return context
+
     async def interrupt(
         self,
         reason: str,
@@ -206,12 +230,11 @@ class SessionManager:
         epoch_anchor: tuple[int, int],
         observations: tuple[SyncObservation, ...],
     ) -> SessionContext:
-        if self.active is None or self.state not in {"recording", "failed"}:
+        if self.active is None or self.state not in {"recording", "failed", "stopping"}:
             raise SessionStateError("no active session to stop")
-        context = self.active
+        context = self.close_recording_window()
         if reason is not None:
             context.failure_reason = reason
-        self.state = "stopping"
         await self._drain_writer()
         if self._writer_error is not None:
             writer_reason = f"EXG writer failed: {self._writer_error}"
@@ -230,7 +253,7 @@ class SessionManager:
         self._finalize_samples(clock_fit, epoch_anchor)
         self._write_time_sync(clock_fit, observations)
         self._write_event(f"session.{final_state}", "session", {"reason": reason})
-        self._write_manifest(final_state, stopped_epoch_ns=time.time_ns())
+        self._write_manifest(final_state, stopped_epoch_ns=context.stopped_epoch_ns)
         self.state = "idle"
         self.active = None
         self._participants = ()
@@ -256,7 +279,7 @@ class SessionManager:
                                 ]
                                 + [
                                     repr(float(batch.channels[channel, sample_index]))
-                                    for channel in self.channel_indices
+                                    for channel in range(4)
                                 ]
                             )
                     except Exception as error:
@@ -318,6 +341,7 @@ class SessionManager:
                 "accepted_count": clock_fit.accepted_count,
                 "nominal_ns_per_tick": clock_fit.nominal_ns_per_tick,
                 "skew_ppm": clock_fit.skew_ppm,
+                "source": clock_fit.source,
             },
             "observations": [asdict(observation) for observation in observations],
         }
@@ -332,6 +356,8 @@ class SessionManager:
             "started_epoch_ns": self.active.started_epoch_ns,
             "started_time": self.active.started_time,
             "stopped_epoch_ns": stopped_epoch_ns,
+            "recording_started_perf_ns": self.active.recording_started_perf_ns,
+            "recording_stopped_perf_ns": self.active.recording_stopped_perf_ns,
             "settings": self.active.settings,
             "channels": [f"CH{index + 1}" for index in self.channel_indices],
             "plugins": [

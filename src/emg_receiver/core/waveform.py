@@ -22,15 +22,25 @@ class WaveformService:
         window_seconds: int = 10,
         channel_indices: tuple[int, ...] = (0,),
         apply_filter: bool = True,
+        filter_low_hz: float = 0.5,
+        filter_high_hz: float = 40.0,
     ) -> None:
         if sample_rate <= 0 or window_seconds <= 0:
             raise ValueError("sample rate and window must be positive")
         self._validate_channel_indices(channel_indices)
+        if apply_filter:
+            self._validate_filter_range(
+                filter_low_hz,
+                filter_high_hz,
+                sample_rate=sample_rate,
+            )
         self.sample_rate = sample_rate
         self.window_seconds = window_seconds
         self.capacity = sample_rate * window_seconds
         self.channel_indices = channel_indices
         self.apply_filter = apply_filter
+        self.filter_low_hz = float(filter_low_hz)
+        self.filter_high_hz = float(filter_high_hz)
         self.received_samples = 0
         self._buffers = {index: deque(maxlen=self.capacity) for index in range(4)}
         self.acc_sample_rate = 50
@@ -61,7 +71,13 @@ class WaveformService:
         with self._lock:
             self.channel_indices = tuple(channel_indices)
 
-    def append(self, batch: ExgBatch) -> None:
+    def set_filter_range(self, low_hz: float, high_hz: float) -> None:
+        self._validate_filter_range(low_hz, high_hz, sample_rate=self.sample_rate)
+        with self._lock:
+            self.filter_low_hz = float(low_hz)
+            self.filter_high_hz = float(high_hz)
+
+    def append(self, batch: ExgBatch) -> int:
         with self._lock:
             previous_received = self.received_samples
             # Channel selection controls display and recording only.  Keep all
@@ -72,14 +88,17 @@ class WaveformService:
             self.received_samples += batch.sample_count
             if previous_received < self.capacity <= self.received_samples:
                 self._markers.append(("calibrated", self.capacity - 1))
+            return previous_received
 
-    def append_acc(self, batch: AccBatch) -> None:
+    def append_acc(self, batch: AccBatch) -> int:
         with self._lock:
+            previous_received = self.acc_received_samples
             for index in range(3):
                 self._acc_buffers[index].extend(
                     int(value) for value in batch.axes[index]
                 )
             self.acc_received_samples += batch.sample_count
+            return previous_received
 
     def add_marker(self, kind: str) -> None:
         if not kind:
@@ -87,6 +106,38 @@ class WaveformService:
         with self._lock:
             sample_index = max(self.received_samples - 1, 0)
             self._markers.append((kind, sample_index))
+
+    def metadata(self) -> dict:
+        """Return small control-plane state without waveform sample arrays."""
+        with self._lock:
+            received = self.received_samples
+            acc_received = self.acc_received_samples
+            enabled = self.channel_indices
+            arrays = {
+                index: np.asarray(self._buffers[index], dtype=np.float64)
+                for index in enabled
+            }
+            first_sample = max(0, received - self.capacity)
+            markers = [
+                {"kind": kind, "sample_index": sample_index}
+                for kind, sample_index in self._markers
+                if first_sample <= sample_index < received
+            ]
+        return {
+            "ready": received >= self.capacity,
+            "received_samples": received,
+            "enabled_channels": list(enabled),
+            "markers": markers,
+            "saturated_channels": [
+                f"CH{index + 1}"
+                for index in enabled
+                if self._is_saturated(arrays[index])
+            ],
+            "acceleration": {
+                "available": acc_received > 0,
+                "received_samples": acc_received,
+            },
+        }
 
     def snapshot(self, max_points: int = 2500) -> dict:
         if max_points <= 1:
@@ -104,6 +155,7 @@ class WaveformService:
             received = self.received_samples
             markers = tuple(self._markers)
             enabled = self.channel_indices
+            filter_range = (self.filter_low_hz, self.filter_high_hz)
         count = min(received, self.capacity)
         if count == 0:
             return {
@@ -116,7 +168,7 @@ class WaveformService:
                 "acceleration": self._acc_snapshot(acc_arrays, acc_received),
             }
         processed = {
-            index: self._display_values(values)
+            index: self._display_values(values, *filter_range)
             for index, values in arrays.items()
             if index in enabled
         }
@@ -184,13 +236,20 @@ class WaveformService:
         at_rail = np.abs(values) >= ADC_FULL_SCALE_VOLTS * 0.999
         return bool(np.count_nonzero(at_rail) / len(values) >= 0.95)
 
-    def _display_values(self, values: np.ndarray) -> np.ndarray:
+    def _display_values(
+        self,
+        values: np.ndarray,
+        low_hz: float,
+        high_hz: float,
+    ) -> np.ndarray:
         if not self.apply_filter or len(values) < self.capacity:
             return values
         nyquist = 0.5 * self.sample_rate
-        if nyquist <= 40:
-            return values
-        coefficients = butter(4, [0.5 / nyquist, 40.0 / nyquist], btype="band")
+        coefficients = butter(
+            4,
+            [low_hz / nyquist, high_hz / nyquist],
+            btype="band",
+        )
         filtered = filtfilt(*coefficients, values)
         return filtered - np.mean(filtered)
 
@@ -210,3 +269,23 @@ class WaveformService:
             or any(type(index) is not int or index not in range(4) for index in channel_indices)
         ):
             raise ValueError("channel indices must be unique values from 0 to 3")
+
+    @staticmethod
+    def _validate_filter_range(
+        low_hz: float,
+        high_hz: float,
+        *,
+        sample_rate: int,
+    ) -> None:
+        if (
+            type(low_hz) not in (int, float)
+            or type(high_hz) not in (int, float)
+            or not np.isfinite(low_hz)
+            or not np.isfinite(high_hz)
+            or low_hz <= 0
+            or high_hz <= low_hz
+            or high_hz >= sample_rate / 2
+        ):
+            raise ValueError(
+                f"display filter must satisfy 0 < low_hz < high_hz < {sample_rate / 2:g}"
+            )

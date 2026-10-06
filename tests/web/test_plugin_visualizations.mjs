@@ -124,6 +124,35 @@ test('dispatches only declared event types and supports shared producers', async
   assert.deepEqual(received.get('beta'), ['shared']);
 });
 
+test('broadcasts the recording boundary to every mounted visualization', async () => {
+  const container = createContainer();
+  const received = new Map();
+  const host = new PluginVisualizationHost({
+    container,
+    importer: async (url) => {
+      const id = url.split('/').at(-2);
+      received.set(id, []);
+      return {
+        createVisualization() {
+          return {
+            onEvent(event) { received.get(id).push(event.type); },
+            destroy() {},
+          };
+        },
+      };
+    },
+  });
+  await host.reconcile([plugin('alpha'), plugin('mediapipe_gesture')]);
+
+  host.dispatch({
+    type: 'session.recording',
+    payload: { started_epoch_ns: 2_500_000_000 },
+  });
+
+  assert.deepEqual(received.get('alpha'), ['session.recording']);
+  assert.deepEqual(received.get('mediapipe_gesture'), ['session.recording']);
+});
+
 test('replays only the latest matching event received while importing', async () => {
   const container = createContainer();
   const loading = deferred();

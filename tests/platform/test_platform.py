@@ -48,6 +48,10 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(settings["device_name"], "EXG_34DA4082")
         self.assertEqual(settings["plugin_settings"]["camera"]["source"], "/dev/video0")
+        self.assertEqual(
+            settings["plugin_settings"]["mediapipe_body_state"],
+            {"confidence": 0.7},
+        )
 
     def test_yaml_store_round_trips_and_leaves_no_temporary_file(self):
         with tempfile.TemporaryDirectory() as directory:

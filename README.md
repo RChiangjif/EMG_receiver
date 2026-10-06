@@ -2,7 +2,7 @@
 
 本專案把 EXG BLE 接收、裝置／主機 time sync、即時波形、錄製、鏡頭與模型整合成
 一個只監聽 `127.0.0.1` 的網站。核心永遠只有一條 BLE 連線；鏡頭、MediaPipe 手勢、
-EXG paper/stone 與後續功能以 Python 外掛按需啟停。
+MediaPipe 起立／坐下、EXG paper/stone 與後續功能以 Python 外掛按需啟停。
 
 ## 安裝
 
@@ -17,7 +17,29 @@ make install
 MediaPipe 及 OpenCV 只在對應外掛啟用時 import。Apple Silicon 請使用 arm64 Python，
 不要透過 Rosetta 建立虛擬環境。
 
-## 啟動
+## 開發啟動
+
+WSL2 開發時，每個開發工作階段只需執行一次：
+
+```bash
+make dev
+```
+
+這個指令會先尋找並 attach 設定的 Bluetooth／Camera USB 裝置，再由 WSL 原生
+Python 啟動網站。裝置尚未 shared 時才會跳出 Windows UAC；已 shared 的裝置不要求
+管理員權限。Docker 不參與網站、BLE 或相機執行。
+
+啟動後修改 `src/emg_receiver/` 內的 Python、HTML、CSS、JavaScript 或 YAML，server
+會自動重啟，既有頁面也會在新 process 就緒時自行重新載入，不必再次執行 `make`。
+USB attach 只在最初執行 `make dev` 時發生，不會在每次 reload 重跑。
+
+> 開發 reload 會正常關閉舊 process；若當時正在錄製，該 session 會以 interrupted
+> 完成收尾。需要不中斷的實機錄製時，請勿同時修改原始碼。
+
+網站會依廣播名稱 `EXG_34DA4082` 自動連接 EXG，不顯示 USB 清單。Webcam 是選用
+裝置，未接上時仍會啟動核心服務；WSL2 預設來源為 `/dev/video0`。
+
+## 穩定啟動
 
 macOS：
 
@@ -29,16 +51,12 @@ make run
 `System Settings → Privacy & Security → Bluetooth / Camera` 開啟終端機或 Python
 啟動器的權限。
 
-WSL2：
+WSL2 若不需要監看檔案，先 attach 裝置再啟動穩定模式：
 
 ```bash
-make run-wsl
+make attach-usb
+make run
 ```
-
-這個指令會自動尋找設定的 Bluetooth／Camera USB 裝置。裝置尚未 shared 時才會
-跳出 Windows UAC，確認後自動 bind、attach 並啟動網站；已 shared 的裝置不要求
-管理員權限。網站啟動後會依廣播名稱 `EXG_34DA4082` 自動連接 EXG，不顯示 USB
-清單。Webcam 是選用裝置，未接上時仍會啟動核心服務；預設來源為 `/dev/video0`。
 
 瀏覽器入口為 <http://127.0.0.1:8765>。也可直接執行：
 
@@ -50,6 +68,23 @@ PYTHONPATH=src .venv/bin/python -m emg_receiver.cli serve \
 CH1–CH4 可直接在波形上方勾選；四個圖位固定保留，未勾選的通道留空且不寫入
 後續 session CSV。錄影期間通道選擇會鎖定。`emg_receiver.yaml` 在網站更新設定時
 原子寫入；改變 camera source 後需重新啟動 server。
+
+右側 `02 MODULES` 的 `DISPLAY BANDPASS` 可即時調整顯示波形的 low/high cut；設定會
+保存到 `emg_receiver.yaml`，但不改動原始錄製資料或 EMG 模型輸入。
+
+即時頁面使用兩條彼此獨立的資料路徑：`/api/v1/events` 只傳 JSON 控制狀態、
+MediaPipe 與其他 module 結果；`/api/v1/waveform` 只傳每個新到 EXG／ACC batch 的
+binary incremental frame，不重送整段歷史。瀏覽器以固定五秒 TypedArray ring buffer
+保存預覽，前景頁面用 `requestAnimationFrame` 目標 60 FPS 重畫。60 FPS 是畫面更新率，
+不會把 sensor batch 拆分、複製或限速成 60 個封包。
+
+所有顯示時間軸都以來源資料的 Unix `timestamp_ns` 對齊到同一個五秒 live window。
+相機 MJPEG 預覽仍使用容量一的最新影格佇列，不等待 EXG 或模型結果；模型較慢時只會
+讓該模型的時間線落後，不會延遲相機畫面。
+
+錄製由 server 在 receiver 收到 raw batch 時直接寫入 SessionManager，不經過任何
+瀏覽器 WebSocket。瀏覽器未連線、切到背景、處理太慢或重新連線時，預覽可以丟棄
+過期畫面 batch，但不會阻塞或遺失 server 端錄製資料。
 
 ## 診斷與重新訓練
 
@@ -75,12 +110,22 @@ PYTHONPATH=src .venv/bin/python -m emg_receiver.cli train-hand-state \
 `src/emg_receiver/plugins/builtin/emg_hand_state/assets/hand_state_model.npz`，
 確認測試後再取代現有模型。
 
+## 程式碼範圍
+
+目前維護、執行與測試的應用程式只有 `src/emg_receiver/`。舊 EXG 程式與韌體原始碼
+集中在 [`reference/`](reference/README.md)，只供查閱既有協定與裝置行為；它們不是
+安裝、runtime、測試或建置輸入，本專案也不提供韌體建置流程。
+
 ## 操作模型
 
 - BLE 會依 `device_name` 自動尋找 `EXG_34DA4082`，也可從 API 掃描後指定裝置。
-- time-sync 與 10 秒 waveform warm-up 完成後才允許 Start。
+- 收到相容資料並完成 10 秒 waveform warm-up 後即可 Start；SY01/SR01 成功時
+  使用低 RTT clock fit，未收到回覆時則以每個封包的 sensor tick／抵達時間建立
+  fallback，不會中斷 BLE 或阻擋錄製。
 - 錄製開始後，外掛開關與錄製設定會鎖定到 Stop 完成。
-- `mediapipe_gesture` 會自動啟用其 `camera` 依賴。
+- `mediapipe_gesture` 與 `mediapipe_body_state` 都會自動啟用其 `camera` 依賴。
+- `mediapipe_body_state` 使用左右膝關節的平均角度判斷 `SITTING`／`STANDING`：
+  `<135°` 為 `SITTING`，`>=135°` 為 `STANDING`。
 - 多個偵測模型可以同時執行；某個選配外掛失敗不會停止 EXG 核心錄製。
 
 ## 新增外掛
@@ -102,7 +147,7 @@ on_session_start(session)
 on_session_stop(session)
 ```
 
-新增原始碼後需重啟 server；已探索的外掛可在網站即時啟停。
+`make dev` 會在新增或修改原始碼後自動重啟 server；已探索的外掛可在網站即時啟停。
 
 ## 錄製資料
 
@@ -123,6 +168,9 @@ sessions/<session-id>/
     ├── mediapipe_gesture/
     │   ├── predictions.csv
     │   └── predictions_20hz.csv
+    ├── mediapipe_body_state/
+    │   ├── predictions.csv
+    │   └── summary.json
     └── <plugin-id>/predictions.csv
 ```
 
@@ -131,6 +179,13 @@ camera frames 與模型結果也使用 Unix nanosecond，可直接對齊。協�
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。Camera 的 `timing.json` 會保留要求值與
 實際 negotiated resolution／FPS／codec；`predictions_20hz.csv` 是舊分析流程可用的
 固定 20 Hz nearest-observation 相容輸出。
+
+Body State 的 `predictions.csv` 保存 `frame_id`、`timestamp_ns`，以及 MediaPipe
+index 0–32 的完整 normalized pose 與 world pose raw data。每個 landmark 的 `x`、
+`y`、`z`、`visibility`、`presence` 都是獨立 CSV 欄位（例如 `pose_0_x`、
+`world_32_presence`），不是 JSON；狀態、膝角與其他衍生 feature 不寫入 CSV，供後續
+data preprocessing 自行計算。`summary.json` 的 `sit_to_stand_count` 記錄錄製範圍內
+`SITTING` 轉為 `STANDING` 的次數，方便快速估計該筆資料量。
 
 ## 驗證
 

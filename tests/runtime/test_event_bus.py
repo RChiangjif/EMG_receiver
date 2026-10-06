@@ -36,6 +36,31 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.QueueEmpty):
             subscription.get_nowait()
 
+    async def test_wildcard_exclusions_are_filtered_before_queueing(self):
+        bus = EventBus()
+        subscription = bus.subscribe(
+            "*",
+            capacity=2,
+            excluded_streams={"camera.frames", "exg.samples"},
+        )
+
+        for index in range(10):
+            bus.publish("camera.frames", index)
+            bus.publish("exg.samples", index)
+        bus.publish("plugin.result.detector", {"state": "OPEN"})
+
+        self.assertEqual(
+            await subscription.get(),
+            ("plugin.result.detector", {"state": "OPEN"}),
+        )
+        self.assertEqual(subscription.dropped_count, 0)
+
+    async def test_stream_specific_subscription_rejects_exclusions(self):
+        bus = EventBus()
+
+        with self.assertRaisesRegex(ValueError, "wildcard"):
+            bus.subscribe("waveform", excluded_streams={"camera.frames"})
+
 
 if __name__ == "__main__":
     unittest.main()

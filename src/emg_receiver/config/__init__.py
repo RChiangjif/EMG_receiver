@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,10 @@ def default_settings(
     return {
         "device_name": "EXG_34DA4082",
         "channels": [0],
+        "waveform_filter": {
+            "low_hz": 0.5,
+            "high_hz": 40.0,
+        },
         "sessions_directory": str(Path(sessions_directory).expanduser()),
         "plugin_settings": {
             "camera": {
@@ -31,6 +36,9 @@ def default_settings(
             "mediapipe_gesture": {
                 "max_hands": 1,
                 "confidence": 0.5,
+            },
+            "mediapipe_body_state": {
+                "confidence": 0.7,
             },
             "emg_hand_state": {},
         },
@@ -88,3 +96,21 @@ def validate_settings(settings: dict[str, Any]) -> None:
             raise ValueError("channels must be a unique list containing values from 0..3")
     if "plugin_settings" in settings and not isinstance(settings["plugin_settings"], dict):
         raise ValueError("plugin_settings must be a mapping")
+    if "waveform_filter" in settings:
+        waveform_filter = settings["waveform_filter"]
+        if not isinstance(waveform_filter, dict):
+            raise ValueError("waveform_filter must be a mapping")
+        low_hz = waveform_filter.get("low_hz")
+        high_hz = waveform_filter.get("high_hz")
+        if (
+            type(low_hz) not in (int, float)
+            or type(high_hz) not in (int, float)
+            or not math.isfinite(low_hz)
+            or not math.isfinite(high_hz)
+            or low_hz <= 0
+            or high_hz <= low_hz
+            or high_hz >= 125
+        ):
+            raise ValueError(
+                "waveform_filter must satisfy 0 < low_hz < high_hz < 125"
+            )

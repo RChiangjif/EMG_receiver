@@ -49,6 +49,7 @@ class CameraPlugin:
         self._running = False
         self._frame_id = 0
         self._recording_directory: Path | None = None
+        self._recording_session = None
         self._frames_file = None
         self._frames_writer = None
         self._frames_temp: Path | None = None
@@ -132,24 +133,29 @@ class CameraPlugin:
 
     async def stop(self) -> None:
         self._running = False
+        if self._capture is not None:
+            # VideoCapture.read() runs in a worker thread and may block until
+            # the device is released. Release first so reload shutdown cannot
+            # wait forever for the capture task it is trying to stop.
+            self._capture.release()
         if self._task is not None:
             await self._task
             self._task = None
         if self._recording_directory is not None:
             await self.on_session_stop(None)
         if self._capture is not None:
-            self._capture.release()
             self._capture = None
 
     async def on_session_start(self, session) -> None:
         directory = Path(session.directory) / "camera"
         directory.mkdir(parents=True, exist_ok=True)
         self._recording_directory = directory
+        self._recording_session = session
         self._frames_temp = directory / "frames.csv.tmp"
         self._frames_file = self._frames_temp.open("w", newline="", encoding="utf-8")
         self._frames_writer = csv.writer(self._frames_file)
         self._frames_writer.writerow(
-            ["frame_id", "capture_perf_ns", "capture_epoch_ns", "timestamp_iso"]
+            ["frame_id", "capture_perf_ns", "timestamp_ns", "timestamp_iso"]
         )
         self._recording_first_epoch_ns = None
         self._recording_last_epoch_ns = None
@@ -175,11 +181,18 @@ class CameraPlugin:
             "first_frame_epoch_ns": self._recording_first_epoch_ns,
             "last_frame_epoch_ns": self._recording_last_epoch_ns,
             "frame_count": self._recording_frame_count,
+            "recording_started_perf_ns": getattr(
+                self._recording_session, "recording_started_perf_ns", None
+            ),
+            "recording_stopped_perf_ns": getattr(
+                self._recording_session, "recording_stopped_perf_ns", None
+            ),
         }
         (directory / "timing.json").write_text(
             json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
         )
         self._recording_directory = None
+        self._recording_session = None
         self._frames_file = None
         self._frames_writer = None
         self._frames_temp = None
@@ -189,6 +202,8 @@ class CameraPlugin:
         try:
             while self._running and self._capture.isOpened():
                 ok, frame = await asyncio.to_thread(self._capture.read)
+                if not self._running:
+                    break
                 if not ok:
                     raise RuntimeError("camera frame capture failed")
                 self.process_frame(self._prepare_frame(frame))
@@ -246,7 +261,13 @@ class CameraPlugin:
                 },
             )
             self._last_status_ns = capture_perf_ns
-        if self._recording_directory is not None:
+        # SessionManager arms the writer first and then flips recording_active
+        # together with EXG ingestion. Legacy callers without that field keep
+        # the previous immediate-recording behaviour.
+        recording_active = self._recording_session is not None and getattr(
+            self._recording_session, "recording_active", True
+        )
+        if self._recording_directory is not None and recording_active:
             self._ensure_video_writer(frame)
             self._video_writer.write(frame)
             self._frames_writer.writerow(

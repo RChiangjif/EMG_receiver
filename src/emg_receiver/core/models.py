@@ -56,3 +56,21 @@ class AccBatch:
     @property
     def sample_count(self) -> int:
         return int(self.axes.shape[1])
+
+
+@dataclass(frozen=True)
+class IndexedExgBatch:
+    """An EXG batch positioned on the receiver's absolute sample timeline."""
+
+    first_sample_index: int
+    batch: ExgBatch
+    first_timestamp_ns: int = 0
+
+
+@dataclass(frozen=True)
+class IndexedAccBatch:
+    """An ACC batch positioned on its independent absolute sample timeline."""
+
+    first_sample_index: int
+    batch: AccBatch
+    first_timestamp_ns: int = 0

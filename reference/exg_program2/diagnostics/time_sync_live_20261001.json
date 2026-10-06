@@ -1,0 +1,52 @@
+{
+  "date": "2026-10-01",
+  "device": {
+    "name": "EXG_34DA4082",
+    "address": "ED:19:34:DA:40:82",
+    "rssi_dbm_at_discovery": -81
+  },
+  "capture": {
+    "duration_seconds": 45,
+    "notifications": 860,
+    "ts01_frames": 840,
+    "sync_replies": 20,
+    "valid_sync_replies": 20,
+    "counter_discontinuities": 0,
+    "large_packet_tick_gaps": 0,
+    "duplicate_packets": 0,
+    "tick_clock_resets": 0,
+    "median_packet_span_ticks": 1571.0,
+    "continuous_sample_intervals": 10907
+  },
+  "rates": {
+    "sensor_tick_hz_vs_windows_qpc": 32767.321806196454,
+    "sample_rate_hz_vs_windows_qpc": 250.3033825552228,
+    "sample_rate_hz_using_nominal_32768_tick": 250.30856308428054,
+    "wsl_perf_vs_windows_qpc_ratio": 0.9999973266469261,
+    "wsl_clock_rate_error_percent": -0.00026733530739120326
+  },
+  "latency": {
+    "sync_rtt_ms_min": 14.629831110703972,
+    "sync_rtt_ms_median": 20.707262357823478,
+    "sync_rtt_ms_max_including_first_exchange": 50.77606474234876,
+    "held_out_midpoint_residual_ms": {
+      "rms": 3.707420160360028,
+      "median_absolute": 1.98375025,
+      "max_absolute": 7.149255
+    }
+  },
+  "host_clock": {
+    "wsl_minus_windows_utc_ms_median": 1.177451,
+    "wsl_minus_windows_utc_ms_min": 0.452349,
+    "wsl_minus_windows_utc_ms_max_including_startup": 8.697015,
+    "wall_clock_steps_over_100ms": []
+  },
+  "receiver_replay": {
+    "stream_frames": 840,
+    "decoder_valid": 840,
+    "sync_replies": 20,
+    "discarded_bytes": 0,
+    "buffered_bytes": 0
+  },
+  "result": "Live TS01 streaming, SY01/SR01 synchronization, WSL/Windows clock agreement, and the production receiver parser all passed."
+}

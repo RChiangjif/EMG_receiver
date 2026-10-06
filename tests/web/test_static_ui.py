@@ -32,6 +32,56 @@ class IdCollector(HTMLParser):
 
 
 class StaticUiTests(unittest.TestCase):
+    def test_initial_camera_markup_does_not_claim_a_reconnection(self):
+        html = (
+            Path(__file__).resolve().parents[2]
+            / "src/emg_receiver/web/static/index.html"
+        ).read_text(encoding="utf-8")
+
+        self.assertNotIn(">CONNECTING<", html)
+
+    def test_waveform_uses_binary_socket_and_sixty_fps_renderer(self):
+        root = Path(__file__).resolve().parents[2]
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(
+            encoding="utf-8"
+        )
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("from '/static/waveform_stream.js?v=20261006-5'", javascript)
+        self.assertIn("from '/static/waveform_renderer.js?v=20261006-5'", javascript)
+        self.assertIn("/api/v1/waveform", javascript)
+        self.assertIn('binaryType = \'arraybuffer\'', javascript)
+        self.assertIn("new WaveformStreamStore", javascript)
+        self.assertIn("decodeWaveformFrame", javascript)
+        self.assertNotIn("waveform.snapshot", javascript)
+        self.assertIn('src="/static/app.js?v=20261007-7"', html)
+
+    def test_background_poll_does_not_fetch_or_redraw_waveform_state(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src/emg_receiver/web/static/app.js"
+        ).read_text(encoding="utf-8")
+
+        polling = source[source.index("window.setInterval(async () => {"):]
+        self.assertIn("renderPolledPlugins(await api('/plugins'));", polling)
+        self.assertNotIn("render(await api('/state'));", polling)
+
+    def test_recording_is_not_blocked_by_optional_clock_sync(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "src/emg_receiver/web/static/app.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "ui.record.disabled = !next.waveform.ready || !next.receiver.protocol_ready;",
+            source,
+        )
+        self.assertNotIn(
+            "ui.record.disabled = !next.waveform.ready || !next.receiver.clock_ready;",
+            source,
+        )
+
     def test_detector_frontends_follow_the_plugin_visualization_contract(self):
         root = Path(__file__).resolve().parents[2]
         builtins = root / "src/emg_receiver/plugins/builtin"
@@ -58,7 +108,7 @@ class StaticUiTests(unittest.TestCase):
             encoding="utf-8"
         )
         for source in (hand_state, gesture):
-            self.assertIn("from '/static/plugin_chart.js'", source)
+            self.assertIn("from '/static/plugin_chart.js?v=20261006-3'", source)
             self.assertIn("export function createVisualization", source)
             self.assertIn("onEvent", source)
             self.assertIn("destroy", source)
@@ -143,25 +193,24 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("ui.ble.textContent = 'RECONNECTING'", javascript)
         self.assertIn("ui.ble.textContent = 'RECONNECT FAILED'", javascript)
         self.assertIn("event.type === 'receiver.status'", javascript)
-        self.assertIn('src="/static/app.js?v=20261005-4"', html)
+        self.assertIn('src="/static/app.js?v=20261007-7"', html)
 
     def test_waveform_draws_all_channels_in_five_second_window_with_marker_styles(self):
-        from pathlib import Path
-
-        javascript = (
-            Path(__file__).resolve().parents[2]
-            / "src/emg_receiver/web/static/app.js"
+        root = Path(__file__).resolve().parents[2]
+        renderer = (
+            root / "src/emg_receiver/web/static/waveform_renderer.js"
         ).read_text(encoding="utf-8")
+        stream = (root / "src/emg_receiver/web/static/waveform_stream.js").read_text(
+            encoding="utf-8"
+        )
 
-        self.assertNotIn("waveform.channels.CH1", javascript)
-        self.assertIn("CHANNEL_NAMES.map", javascript)
-        self.assertIn("VISIBLE_WAVEFORM_SECONDS = 5", javascript)
-        self.assertIn("VISIBLE_WAVEFORM_POINTS = 1250", javascript)
-        self.assertIn("setLineDash(marker.kind === 'stop'", javascript)
-        self.assertIn("TIME (S)", javascript)
-        self.assertIn("channelName", javascript)
-        self.assertIn("drawAcceleration(waveform.acceleration)", javascript)
-        self.assertIn("WAITING FOR ACC PACKETS", javascript)
+        self.assertIn("CHANNEL_NAMES", renderer)
+        self.assertIn("this.waveformCanvases.forEach", renderer)
+        self.assertIn("setLineDash(marker.kind === 'stop'", renderer)
+        self.assertIn("TIME (S)", renderer)
+        self.assertIn("WAITING FOR ACC PACKETS", renderer)
+        self.assertIn("capacities.exg", stream)
+        self.assertIn("capacities.acc", stream)
 
     def test_connection_and_exg_stream_have_separate_statuses(self):
         from pathlib import Path
@@ -203,12 +252,33 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("querySelectorAll('[data-waveform-channel]')", javascript)
         self.assertIn("channels: selectedChannels", javascript)
         self.assertIn("next.session.state !== 'idle'", javascript)
-        self.assertIn("allValues.length === times.length", javascript)
+        self.assertIn("new WaveformRenderer", javascript)
+        self.assertIn("waveformStore.configure(control)", javascript)
         self.assertIn(
             "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)",
             css,
         )
         self.assertNotIn("grid-template-columns: minmax(0, 2fr)", css)
+
+    def test_modules_panel_has_a_live_display_filter_control(self):
+        root = Path(__file__).resolve().parents[2]
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(
+            encoding="utf-8"
+        )
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(
+            encoding="utf-8"
+        )
+
+        modules = html.index("<h2>MODULES</h2>")
+        filter_form = html.index('id="waveform-filter-form"')
+        plugins = html.index('id="plugins"')
+        self.assertLess(modules, filter_form)
+        self.assertLess(filter_form, plugins)
+        self.assertIn('id="waveform-filter-low"', html)
+        self.assertIn('id="waveform-filter-high"', html)
+        self.assertIn("waveform_filter: { low_hz: lowHz, high_hz: highHz }", javascript)
+        self.assertIn("RAW RECORDING AND MODEL INPUT ARE UNAFFECTED", html)
+        self.assertIn('src="/static/app.js?v=20261007-7"', html)
 
     def test_camera_overlay_draws_multiple_hands_and_reports_both_fps_values(self):
         from pathlib import Path
@@ -217,15 +287,52 @@ class StaticUiTests(unittest.TestCase):
         javascript = (root / "src/emg_receiver/web/static/app.js").read_text(
             encoding="utf-8"
         )
+        overlay = (root / "src/emg_receiver/web/static/camera_overlay.js").read_text(
+            encoding="utf-8"
+        )
         css = (root / "src/emg_receiver/web/static/style.css").read_text(
             encoding="utf-8"
         )
 
-        self.assertIn("observation?.hands", javascript)
+        self.assertIn("handObservation?.hands", overlay)
         self.assertIn("mediapipe.status", javascript)
-        self.assertIn("MP ${mediapipeStatus.inference_fps.toFixed(1)} FPS", javascript)
+        self.assertIn("? `MP ${inferenceFps.toFixed(1)} FPS`", javascript)
+        self.assertIn(": 'MP WAIT'", javascript)
         self.assertIn("classList.toggle('warning'", javascript)
         self.assertIn(".metric.warning", css)
+
+    def test_modules_name_the_hand_mediapipe_control_unambiguously(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = yaml.safe_load(
+            (
+                root
+                / "src/emg_receiver/plugins/builtin/mediapipe_gesture/manifest.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        javascript = (
+            root / "src/emg_receiver/web/static/app.js"
+        ).read_text(encoding="utf-8")
+
+        self.assertEqual(manifest["name"], "Hand Gesture (MediaPipe)")
+        self.assertIn("plugin.id !== 'camera'", javascript)
+        self.assertIn("setPlugin(plugin.id, plugin.state !== 'running')", javascript)
+
+    def test_camera_overlay_receives_body_state_events(self):
+        root = Path(__file__).resolve().parents[2]
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(
+            encoding="utf-8"
+        )
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn(
+            "from '/static/camera_overlay.js?v=20261006-1'",
+            javascript,
+        )
+        self.assertIn("cameraOverlay.onEvent(event);", javascript)
+        self.assertIn('aria-label="MediaPipe landmark overlay"', html)
+        self.assertIn('src="/static/app.js?v=20261007-7"', html)
 
     def test_plugin_visualization_host_is_below_waveforms_and_wired_to_events(self):
         from pathlib import Path

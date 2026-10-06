@@ -11,7 +11,8 @@ AGENTS.md
 emg_receiver.yaml
 
 # Local reference source and real training captures
-EMG_firmware_source_code/
+# Large local firmware archive retained only for protocol/device reference
+reference/firmware/
 training_data/
 
 # Recorded EMG and camera data must stay local

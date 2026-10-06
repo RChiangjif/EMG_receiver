@@ -9,7 +9,7 @@ POWERSHELL ?= powershell.exe
 BLUETOOTH_VIDPID ?= 8087:0026
 CAMERA_VIDPID ?= 046d:082b
 
-.PHONY: install run run-wsl test attach-usb
+.PHONY: install dev run test attach-usb
 
 install:
 	$(PIP) install -e '.[camera,models,dev]'
@@ -18,7 +18,9 @@ run:
 	cd "$(PROJECT_ROOT)" && PYTHONPATH="$(PROJECT_ROOT)/src" \
 		$(PYTHON) -m emg_receiver.cli serve --open --port "$(PORT)"
 
-run-wsl: attach-usb run
+dev: attach-usb
+	cd "$(PROJECT_ROOT)" && PYTHONPATH="$(PROJECT_ROOT)/src" \
+		$(PYTHON) -m emg_receiver.cli serve --reload --open --port "$(PORT)"
 
 test:
 	cd "$(PROJECT_ROOT)" && PYTHONPATH="$(PROJECT_ROOT)/src:$(PROJECT_ROOT)" \

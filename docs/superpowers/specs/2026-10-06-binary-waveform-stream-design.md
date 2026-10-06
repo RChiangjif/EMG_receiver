@@ -75,7 +75,7 @@ silently compressing time.
 ## Binary Protocol
 
 All integer and floating-point fields use little-endian byte order. Every frame
-starts with this 24-byte header:
+starts with this 32-byte header:
 
 | Offset | Type | Field |
 | ---: | --- | --- |
@@ -87,6 +87,7 @@ starts with this 24-byte header:
 | 12 | `uint16` | sample rate in Hz |
 | 14 | `uint16` | reserved, must be zero |
 | 16 | `uint64` | absolute first-sample index |
+| 24 | `uint64` | Unix nanosecond timestamp of the first sample |
 
 EXG payloads contain one little-endian `float32` block per selected channel, in
 ascending channel order. Each block has `samples per channel` values expressed

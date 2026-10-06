@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 import logging
@@ -15,10 +16,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from emg_receiver.config import validate_settings
+from emg_receiver.web.waveform_stream import LiveWaveformEncoder
 
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 INTERNAL_EVENT_STREAMS = {"exg.samples", "camera.frames", "camera.preview"}
+CORE_BROWSER_EVENT_STREAMS = {
+    "plugin.error",
+    "receiver.status",
+    "session.recording",
+    "waveform.status",
+}
 LOGGER = logging.getLogger(__name__)
 
 
@@ -30,6 +38,7 @@ class RuntimeServices:
     plugins: Any
     sessions: Any
     settings: dict[str, Any]
+    reload_token: str | None = None
     manage_receiver: bool = False
     settings_store: Any = None
     auto_plugins: tuple[str, ...] = ("camera",)
@@ -37,9 +46,9 @@ class RuntimeServices:
 
     def snapshot(self) -> dict[str, Any]:
         active = self.sessions.active
-        return {
+        snapshot = {
             "receiver": self.receiver.status.as_dict(),
-            "waveform": self.waveform.snapshot(),
+            "waveform": self.waveform.metadata(),
             "session": {
                 "state": self.sessions.state,
                 "id": active.session_id if active is not None else None,
@@ -47,6 +56,77 @@ class RuntimeServices:
             "plugins": [status.as_dict() for status in self.plugins.statuses()],
             "settings": self.settings,
         }
+        if self.reload_token is not None:
+            snapshot["development"] = {"reload_token": self.reload_token}
+        return snapshot
+
+
+class BrowserEventMux:
+    """Fan public streams into one socket without sharing their drop queues."""
+
+    def __init__(self, bus: Any, streams) -> None:
+        self._subscriptions = {
+            stream: bus.subscribe(stream, capacity=1)
+            for stream in dict.fromkeys(streams)
+        }
+        self._tasks: dict[asyncio.Task, str] = {}
+        self._ready = deque()
+        self._closed = False
+
+    async def get(self) -> tuple[str, Any]:
+        if self._closed:
+            raise RuntimeError("browser event multiplexer is closed")
+        if self._ready:
+            return self._ready.popleft()
+        if not self._tasks:
+            self._tasks = {
+                asyncio.create_task(subscription.get()): stream
+                for stream, subscription in self._subscriptions.items()
+            }
+        completed, _pending = await asyncio.wait(
+            self._tasks,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in sorted(completed, key=lambda item: self._tasks[item]):
+            stream = self._tasks.pop(task)
+            self._ready.append((stream, task.result()))
+            subscription = self._subscriptions[stream]
+            self._tasks[asyncio.create_task(subscription.get())] = stream
+        return self._ready.popleft()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for subscription in self._subscriptions.values():
+            subscription.close()
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+        self._ready.clear()
+
+
+def browser_event_streams(plugins) -> tuple[str, ...]:
+    streams = set(CORE_BROWSER_EVENT_STREAMS)
+    for status in plugins.statuses():
+        streams.update(getattr(status.manifest, "produces", ()))
+    streams.difference_update(INTERNAL_EVENT_STREAMS)
+    return tuple(sorted(streams))
+
+
+def _waveform_encoder(waveform: Any) -> LiveWaveformEncoder:
+    return LiveWaveformEncoder(
+        sample_rate=waveform.sample_rate,
+        acc_sample_rate=waveform.acc_sample_rate,
+        channel_indices=tuple(waveform.channel_indices),
+        apply_filter=waveform.apply_filter,
+        low_hz=waveform.filter_low_hz,
+        high_hz=waveform.filter_high_hz,
+        window_seconds=5,
+    )
 
 
 class ConnectRequest(BaseModel):
@@ -57,10 +137,16 @@ class PluginStateRequest(BaseModel):
     enabled: bool
 
 
+class WaveformFilterRequest(BaseModel):
+    low_hz: float
+    high_hz: float
+
+
 class SettingsRequest(BaseModel):
     device_name: str | None = None
     channels: list[int] | None = None
     plugin_settings: dict[str, dict[str, Any]] | None = None
+    waveform_filter: WaveformFilterRequest | None = None
 
 
 class LoopbackGuardMiddleware:
@@ -217,9 +303,12 @@ def create_app(services: RuntimeServices) -> FastAPI:
 
     @app.patch("/api/v1/settings")
     async def update_settings(request: SettingsRequest):
-        if services.sessions.state != "idle":
-            raise HTTPException(status_code=409, detail="settings are locked while recording")
         updates = request.model_dump(exclude_none=True)
+        if services.sessions.state != "idle" and set(updates) != {"waveform_filter"}:
+            raise HTTPException(
+                status_code=409,
+                detail="only the display filter can change while recording",
+            )
         channels = updates.get("channels")
         if channels is not None and (
             any(type(index) is not int or index not in range(4) for index in channels)
@@ -240,8 +329,16 @@ def create_app(services: RuntimeServices) -> FastAPI:
             selected = tuple(updates["channels"])
             services.waveform.set_channel_indices(selected)
             services.sessions.set_channel_indices(selected)
+        if "waveform_filter" in updates:
+            waveform_filter = updates["waveform_filter"]
+            services.waveform.set_filter_range(
+                waveform_filter["low_hz"],
+                waveform_filter["high_hz"],
+            )
         if "plugin_settings" in updates:
             services.plugins.settings = updates["plugin_settings"]
+        if "channels" in updates or "waveform_filter" in updates:
+            services.bus.publish("waveform.config", None)
         return services.settings
 
     @app.post("/api/v1/sessions", status_code=201)
@@ -255,8 +352,13 @@ def create_app(services: RuntimeServices) -> FastAPI:
                 participants=services.plugins.running_recording_plugins(),
                 settings=services.settings,
             )
-            await services.receiver.start_recording_sync()
             services.waveform.add_marker("start")
+            services.bus.publish("waveform.status", services.waveform.metadata())
+            services.bus.publish(
+                "session.recording",
+                {"started_epoch_ns": context.started_epoch_ns},
+            )
+            await services.receiver.start_recording_sync()
         except Exception as error:
             services.plugins.set_mutations_locked(False)
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -269,8 +371,12 @@ def create_app(services: RuntimeServices) -> FastAPI:
             raise HTTPException(status_code=404, detail="active session not found")
         if services.receiver.epoch_anchor is None:
             raise HTTPException(status_code=409, detail="clock epoch anchor unavailable")
-        services.waveform.add_marker("stop")
         try:
+            # Close camera and EXG at one common boundary before final clock
+            # maintenance. The sync burst must not extend either recording.
+            services.sessions.close_recording_window()
+            services.waveform.add_marker("stop")
+            services.bus.publish("waveform.status", services.waveform.metadata())
             try:
                 await services.receiver.stop_recording_sync()
             except Exception as error:
@@ -279,7 +385,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
                     services.sessions.add_warning("time_sync", message)
                 LOGGER.warning(message)
             context = await services.sessions.stop(
-                clock_fit=services.receiver.time_sync.fit(),
+                clock_fit=services.receiver.clock_fit(),
                 epoch_anchor=services.receiver.epoch_anchor,
                 observations=tuple(services.receiver.time_sync.observations),
             )
@@ -297,22 +403,95 @@ def create_app(services: RuntimeServices) -> FastAPI:
     @app.websocket("/api/v1/events")
     async def events(websocket: WebSocket):
         await websocket.accept()
-        subscription = services.bus.subscribe("*", capacity=64)
+        events = BrowserEventMux(
+            services.bus,
+            browser_event_streams(services.plugins),
+        )
+        event_task: asyncio.Task | None = None
+        client_task: asyncio.Task | None = None
         try:
             await websocket.send_json(
                 _event("state.snapshot", "server", services.snapshot())
             )
+            event_task = asyncio.create_task(events.get())
+            client_task = asyncio.create_task(websocket.receive())
             while True:
-                stream, payload = await subscription.get()
-                if stream in INTERNAL_EVENT_STREAMS:
-                    continue
-                await websocket.send_json(
-                    _event(stream, stream.split(".")[0], payload)
+                completed, _pending = await asyncio.wait(
+                    (event_task, client_task),
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
+                if client_task in completed:
+                    message = client_task.result()
+                    if message["type"] == "websocket.disconnect":
+                        break
+                    client_task = asyncio.create_task(websocket.receive())
+                if event_task in completed:
+                    stream, payload = event_task.result()
+                    await websocket.send_json(
+                        _event(stream, stream.split(".")[0], payload)
+                    )
+                    event_task = asyncio.create_task(events.get())
         except WebSocketDisconnect:
             pass
         finally:
-            subscription.close()
+            for task in (event_task, client_task):
+                if task is not None:
+                    task.cancel()
+            pending = tuple(
+                task for task in (event_task, client_task) if task is not None
+            )
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            await events.close()
+
+    @app.websocket("/api/v1/waveform")
+    async def waveform(websocket: WebSocket):
+        await websocket.accept()
+        events = BrowserEventMux(
+            services.bus,
+            ("waveform.exg", "waveform.acc", "waveform.config", "waveform.reset"),
+        )
+        event_task: asyncio.Task | None = None
+        client_task: asyncio.Task | None = None
+        try:
+            encoder = _waveform_encoder(services.waveform)
+            await websocket.send_json(encoder.hello())
+            event_task = asyncio.create_task(events.get())
+            client_task = asyncio.create_task(websocket.receive())
+            while True:
+                completed, _pending = await asyncio.wait(
+                    (event_task, client_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if client_task in completed:
+                    message = client_task.result()
+                    if message["type"] == "websocket.disconnect":
+                        break
+                    client_task = asyncio.create_task(websocket.receive())
+                if event_task in completed:
+                    stream, payload = event_task.result()
+                    if stream in {"waveform.config", "waveform.reset"}:
+                        encoder = _waveform_encoder(services.waveform)
+                        await websocket.send_json(encoder.hello(reset=True))
+                    elif stream == "waveform.exg":
+                        frame = encoder.encode_exg(payload)
+                        if frame is not None:
+                            await websocket.send_bytes(frame)
+                    elif stream == "waveform.acc":
+                        await websocket.send_bytes(encoder.encode_acc(payload))
+                    event_task = asyncio.create_task(events.get())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            for task in (event_task, client_task):
+                if task is not None:
+                    task.cancel()
+            pending = tuple(
+                task for task in (event_task, client_task) if task is not None
+            )
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            await events.close()
 
     @app.get("/api/v1/camera/stream.mjpeg")
     async def camera_preview(_request: Request):

@@ -5,6 +5,7 @@ from pathlib import Path
 from emg_receiver.core.time_sync import (
     AmbiguousTickGap,
     NoSyncObservations,
+    PacketClockEstimator,
     SyncObservation,
     TickUnwrapper,
     anchor_epoch_ns,
@@ -108,6 +109,20 @@ class TimeSyncTests(unittest.TestCase):
         fit = fit_clock(observations, 1)
         self.assertAlmostEqual(fit.skew_ppm, 83_000, delta=1)
         self.assertEqual(fit.pc_ns(120 * 32768), 1_129_960_000_000)
+
+    def test_packet_clock_fallback_uses_nominal_short_fit_and_observed_long_fit(self):
+        short = PacketClockEstimator(1_000)
+        short.add(1_000, 10_000_000_000)
+        short.add(2_000, 11_010_000_000)
+        short_fit = short.fit()
+        self.assertEqual(short_fit.source, "packet_arrival")
+        self.assertEqual(short_fit.ns_per_tick, 1_000_000)
+
+        long = PacketClockEstimator(1_000)
+        long.add(1_000, 10_000_000_000)
+        long.add(41_000, 50_400_000_000)
+        long_fit = long.fit()
+        self.assertAlmostEqual(long_fit.ns_per_tick, 1_010_000)
 
     def test_config_validation(self):
         root = Path(__file__).resolve().parents[2]

@@ -14,14 +14,25 @@ warnings.filterwarnings(
 
 from fastapi.testclient import TestClient
 
-from emg_receiver.app import RuntimeServices, _supervise_plugin, create_app
+from emg_receiver.app import (
+    RuntimeServices,
+    _supervise_plugin,
+    browser_event_streams,
+    create_app,
+)
 from emg_receiver.config import ConfigStore
-from emg_receiver.core.models import ExgBatch
+from emg_receiver.core.models import (
+    AccBatch,
+    ExgBatch,
+    IndexedAccBatch,
+    IndexedExgBatch,
+)
 from emg_receiver.core.time_sync import ClockFit
 from emg_receiver.plugins.manager import PluginManager
 from emg_receiver.recording.session import AcquisitionReadiness, SessionManager
 from emg_receiver.runtime.event_bus import EventBus
 from emg_receiver.services.connection import DeviceInfo
+from emg_receiver.web.waveform_stream import HEADER
 
 
 class FakeReceiver:
@@ -42,6 +53,9 @@ class FakeReceiver:
 
     def readiness(self):
         return AcquisitionReadiness(True, True, True)
+
+    def clock_fit(self):
+        return self.time_sync.fit()
 
     async def scan(self):
         return [DeviceInfo(id="uuid", name="EXG_34DA4082", rssi=-42)]
@@ -80,7 +94,12 @@ class FakePlugins:
                     "name": plugin_id,
                     "dependencies": [],
                 },
-                manifest=SimpleNamespace(id=plugin_id),
+                manifest=SimpleNamespace(
+                    id=plugin_id,
+                    produces=("plugin.result.detector",)
+                    if plugin_id == "detector"
+                    else ("camera.frames", "camera.preview", "camera.status"),
+                ),
             )
             for plugin_id, state in self.states.items()
         )
@@ -116,6 +135,7 @@ class FakeSessions:
         self.active = SimpleNamespace(
             session_id="20261004_120000_1",
             directory=self.sessions_root / "20261004_120000_1",
+            started_epoch_ns=1_791_282_760_224_950_648,
         )
         return self.active
 
@@ -125,16 +145,30 @@ class FakeSessions:
         self.active = None
         return completed
 
+    def close_recording_window(self):
+        self.state = "stopping"
+        return self.active
+
 
 class FakeWaveform:
     ready = True
 
     def __init__(self):
         self.markers = []
+        self.sample_rate = 250
+        self.acc_sample_rate = 50
+        self.window_seconds = 10
+        self.apply_filter = True
         self.channel_indices = (0,)
+        self.filter_low_hz = 0.5
+        self.filter_high_hz = 40.0
 
     def set_channel_indices(self, channel_indices):
         self.channel_indices = tuple(channel_indices)
+
+    def set_filter_range(self, low_hz, high_hz):
+        self.filter_low_hz = float(low_hz)
+        self.filter_high_hz = float(high_hz)
 
     def add_marker(self, kind):
         self.markers.append(kind)
@@ -146,6 +180,19 @@ class FakeWaveform:
             "time_s": [-0.004, 0.0],
             "channels": {"CH1": [0.0, 0.1]},
             "markers": [],
+        }
+
+    def metadata(self):
+        return {
+            "ready": True,
+            "received_samples": 2500,
+            "enabled_channels": list(self.channel_indices),
+            "markers": [
+                {"kind": kind, "sample_index": 2499}
+                for kind in self.markers
+            ],
+            "saturated_channels": [],
+            "acceleration": {"available": False, "received_samples": 0},
         }
 
 
@@ -222,6 +269,9 @@ class ApiTests(unittest.TestCase):
     def test_state_and_ble_control_use_versioned_routes(self):
         state = self.client.get("/api/v1/state").json()
         self.assertEqual(state["receiver"]["state"], "connected")
+        self.assertNotIn("time_s", state["waveform"])
+        self.assertNotIn("channels", state["waveform"])
+        self.assertNotIn("development", state)
         devices = self.client.get("/api/v1/ble/devices").json()
         self.assertEqual(devices[0]["id"], "uuid")
 
@@ -232,6 +282,16 @@ class ApiTests(unittest.TestCase):
         response = self.client.post("/api/v1/ble/reconnect")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.receiver.reconnects, 1)
+
+    def test_state_exposes_reload_token_only_for_development_server(self):
+        self.services.reload_token = "reload-instance-2"
+
+        state = self.client.get("/api/v1/state").json()
+
+        self.assertEqual(
+            state["development"],
+            {"reload_token": "reload-instance-2"},
+        )
 
     def test_reconnect_is_rejected_while_recording(self):
         self.sessions.state = "recording"
@@ -260,6 +320,33 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(self.plugins.locked)
         self.assertEqual(self.services.waveform.markers, ["start", "stop"])
 
+    def test_recording_markers_publish_lightweight_waveform_status(self):
+        subscription = self.bus.subscribe("waveform.status", capacity=1)
+
+        started = self.client.post("/api/v1/sessions", json={})
+        start_status = subscription.get_nowait()
+        self.client.post(
+            f"/api/v1/sessions/{started.json()['id']}/stop",
+            json={},
+        )
+        stop_status = subscription.get_nowait()
+
+        self.assertEqual(start_status["markers"][-1]["kind"], "start")
+        self.assertEqual(stop_status["markers"][-1]["kind"], "stop")
+        self.assertNotIn("channels", stop_status)
+
+    def test_recording_start_publishes_epoch_boundary_for_browser_visualizations(self):
+        subscription = self.bus.subscribe("session.recording", capacity=1)
+
+        started = self.client.post("/api/v1/sessions", json={})
+
+        self.assertEqual(started.status_code, 201)
+        self.assertEqual(
+            subscription.get_nowait(),
+            {"started_epoch_ns": 1_791_282_760_224_950_648},
+        )
+        self.assertIn("session.recording", browser_event_streams(self.plugins))
+
     def test_final_sync_failure_still_finalizes_recording_with_existing_fit(self):
         async def failed_final_sync():
             raise OSError("BLE disconnected during final sync")
@@ -276,6 +363,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(stopped.json()["state"], "completed")
         self.assertEqual(self.sessions.state, "idle")
         self.assertFalse(self.plugins.locked)
+
+    def test_recording_window_closes_before_final_sync(self):
+        states_seen = []
+
+        async def observe_final_sync():
+            states_seen.append(self.sessions.state)
+
+        self.receiver.stop_recording_sync = observe_final_sync
+        started = self.client.post("/api/v1/sessions", json={})
+
+        stopped = self.client.post(
+            f"/api/v1/sessions/{started.json()['id']}/stop",
+            json={},
+        )
+
+        self.assertEqual(stopped.status_code, 200)
+        self.assertEqual(states_seen, ["stopping"])
 
     def test_foreign_host_and_origin_cannot_control_hardware(self):
         foreign_host = self.client.post(
@@ -326,6 +430,85 @@ class ApiTests(unittest.TestCase):
 
             self.assertEqual(event["type"], "plugin.result.detector")
 
+    def test_waveform_websocket_sends_hello_then_incremental_binary_frames(self):
+        exg_batch = ExgBatch(
+            sensor_ticks=np.array([1, 2], dtype=np.uint64),
+            counters=np.array([1, 2], dtype=np.uint8),
+            channels=np.array([
+                [1.0, 2.0],
+                [11.0, 12.0],
+                [21.0, 22.0],
+                [31.0, 32.0],
+            ]),
+            received_perf_ns=1,
+        )
+        acc_batch = AccBatch(
+            axes=np.array([[1, 2], [3, 4], [5, 6]], dtype=np.int16),
+            received_perf_ns=2,
+        )
+
+        with self.client.websocket_connect(
+            "/api/v1/waveform",
+            headers={"origin": "http://testserver"},
+        ) as websocket:
+            hello = websocket.receive_json()
+            self.assertEqual(hello["type"], "hello")
+            self.assertEqual(hello["capacities"], {"exg": 1250, "acc": 250})
+
+            self.bus.publish(
+                "waveform.exg",
+                IndexedExgBatch(100, exg_batch, 1_800_000_000_000_000_000),
+            )
+            exg_frame = websocket.receive_bytes()
+            self.assertEqual(
+                HEADER.unpack_from(exg_frame),
+                (b"EWV1", 1, 1, 2, 0, 250, 0, 100, 1_800_000_000_000_000_000),
+            )
+
+            self.bus.publish(
+                "waveform.acc",
+                IndexedAccBatch(20, acc_batch, 1_800_000_000_020_000_000),
+            )
+            acc_frame = websocket.receive_bytes()
+            self.assertEqual(
+                HEADER.unpack_from(acc_frame),
+                (b"EWV1", 2, 0, 2, 1, 50, 0, 20, 1_800_000_000_020_000_000),
+            )
+
+    def test_waveform_websocket_resets_after_live_filter_change(self):
+        with self.client.websocket_connect(
+            "/api/v1/waveform",
+            headers={"origin": "http://testserver"},
+        ) as websocket:
+            websocket.receive_json()
+
+            response = self.client.patch(
+                "/api/v1/settings",
+                json={"waveform_filter": {"low_hz": 20, "high_hz": 100}},
+            )
+            reset = websocket.receive_json()
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(reset["type"], "reset")
+            self.assertEqual(reset["filter"], {
+                "enabled": True,
+                "low_hz": 20.0,
+                "high_hz": 100.0,
+            })
+
+        self.assertFalse(self.bus.has_subscribers("waveform.exg"))
+        self.assertFalse(self.bus.has_subscribers("waveform.acc"))
+
+    def test_foreign_origin_cannot_open_waveform_websocket(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(
+                "/api/v1/waveform",
+                headers={"origin": "https://attacker.example"},
+            ):
+                pass
+
     def test_invalid_settings_are_rejected_without_mutating_live_state(self):
         response = self.client.patch("/api/v1/settings", json={"channels": [0, 0]})
 
@@ -346,9 +529,69 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.services.waveform.channel_indices, ())
         self.assertEqual(self.sessions.channel_indices, ())
 
+    def test_display_filter_applies_live_and_remains_editable_while_recording(self):
+        self.sessions.state = "recording"
+
+        response = self.client.patch(
+            "/api/v1/settings",
+            json={"waveform_filter": {"low_hz": 20, "high_hz": 100}},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.services.settings["waveform_filter"],
+            {"low_hz": 20.0, "high_hz": 100.0},
+        )
+        self.assertEqual(self.services.waveform.filter_low_hz, 20.0)
+        self.assertEqual(self.services.waveform.filter_high_hz, 100.0)
+        saved = ConfigStore(Path(self.temp.name) / "settings.yaml").load(defaults={})
+        self.assertEqual(saved["waveform_filter"]["high_hz"], 100.0)
+
+        locked = self.client.patch("/api/v1/settings", json={"channels": [1]})
+        self.assertEqual(locked.status_code, 409)
+
+    def test_invalid_display_filter_does_not_mutate_live_state(self):
+        response = self.client.patch(
+            "/api/v1/settings",
+            json={"waveform_filter": {"low_hz": 40, "high_hz": 20}},
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn("waveform_filter", self.services.settings)
+        self.assertEqual(self.services.waveform.filter_low_hz, 0.5)
+        self.assertEqual(self.services.waveform.filter_high_hz, 40.0)
+
     def test_preview_requires_running_camera(self):
         response = self.client.get("/api/v1/camera/stream.mjpeg")
         self.assertEqual(response.status_code, 409)
+
+
+class BrowserEventMuxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_public_stream_keeps_its_latest_event_independently(self):
+        from emg_receiver.app import BrowserEventMux
+
+        bus = EventBus()
+        mux = BrowserEventMux(
+            bus,
+            ("waveform.snapshot", "plugin.result.mediapipe_gesture"),
+        )
+        try:
+            bus.publish(
+                "plugin.result.mediapipe_gesture",
+                {"hand_detected": True},
+            )
+            for index in range(20):
+                bus.publish("waveform.snapshot", {"index": index})
+
+            received = dict([await mux.get(), await mux.get()])
+
+            self.assertEqual(
+                received["plugin.result.mediapipe_gesture"],
+                {"hand_detected": True},
+            )
+            self.assertEqual(received["waveform.snapshot"], {"index": 19})
+        finally:
+            await mux.close()
 
 
 class PluginFrontendApiTests(unittest.TestCase):
@@ -432,6 +675,56 @@ class PluginSupervisorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ShutdownTests(unittest.TestCase):
+    def test_idle_event_websocket_does_not_block_server_shutdown(self):
+        import json
+
+        import uvicorn
+        import websockets
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as directory:
+                services = RuntimeServices(
+                    bus=EventBus(),
+                    receiver=FakeReceiver(),
+                    waveform=FakeWaveform(),
+                    plugins=FakePlugins(),
+                    sessions=FakeSessions(directory),
+                    settings={},
+                    auto_plugins=(),
+                )
+                server = uvicorn.Server(uvicorn.Config(
+                    create_app(services),
+                    host="127.0.0.1",
+                    port=0,
+                    log_level="critical",
+                ))
+                server_task = asyncio.create_task(server.serve())
+                websocket = None
+                try:
+                    for _attempt in range(100):
+                        if server.started:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(server.started)
+                    port = server.servers[0].sockets[0].getsockname()[1]
+                    websocket = await websockets.connect(
+                        f"ws://127.0.0.1:{port}/api/v1/events",
+                        origin=f"http://127.0.0.1:{port}",
+                    )
+                    snapshot = json.loads(await websocket.recv())
+                    self.assertEqual(snapshot["type"], "state.snapshot")
+
+                    server.should_exit = True
+                    await asyncio.wait_for(asyncio.shield(server_task), timeout=1)
+                finally:
+                    if websocket is not None:
+                        await websocket.close()
+                    if not server_task.done():
+                        server_task.cancel()
+                    await asyncio.gather(server_task, return_exceptions=True)
+
+        asyncio.run(scenario())
+
     def test_shutdown_interrupts_active_session_before_plugins_are_disabled(self):
         events = []
 

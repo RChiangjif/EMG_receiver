@@ -88,9 +88,12 @@ The existing program also sends:
 ```
 
 This command has only one-second resolution and is not the precision clock
-alignment mechanism.  One capture showed a sensor tick/counter restart after
-the command, so it must only be sent before recording.  `SY01/SR01` plus the
-packet RTC ticks provide the actual PC alignment.
+alignment mechanism. One capture showed a sensor tick/counter restart after
+the command, so the receiver does not send it during normal connection or
+reconnection. The diagnostic tool can still send it explicitly when requested.
+`SY01/SR01` plus the packet RTC ticks provide the preferred PC alignment; when
+no exchange succeeds, packet tick/arrival regression provides a non-fatal
+fallback.
 
 ## Remaining uncertainty
 

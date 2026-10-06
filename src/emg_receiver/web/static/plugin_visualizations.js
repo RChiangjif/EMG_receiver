@@ -3,6 +3,8 @@ function errorMessage(error) {
   return String(error || 'unknown visualization error');
 }
 
+const GLOBAL_VISUALIZATION_EVENTS = new Set(['session.recording']);
+
 export class PluginVisualizationHost {
   constructor({
     container,
@@ -69,7 +71,8 @@ export class PluginVisualizationHost {
   dispatch(event) {
     if (!event || typeof event.type !== 'string') return;
     for (const record of this.records.values()) {
-      if (!record.produces.has(event.type)) continue;
+      if (!GLOBAL_VISUALIZATION_EVENTS.has(event.type)
+        && !record.produces.has(event.type)) continue;
       if (record.state === 'loading') {
         record.bufferedEvent = event;
       } else if (record.state === 'mounted' && record.instance) {

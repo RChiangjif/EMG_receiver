@@ -20,6 +20,98 @@ def batch(values: list[float], first_tick: int) -> ExgBatch:
 
 
 class WaveformServiceTests(unittest.TestCase):
+    def test_metadata_contains_absolute_markers_but_no_sample_arrays(self):
+        waveform = WaveformService(
+            sample_rate=2,
+            window_seconds=2,
+            channel_indices=(0, 2),
+            apply_filter=False,
+        )
+        waveform.append(batch([1.0, 2.0, 3.0, 4.0], 10))
+        waveform.add_marker("start")
+
+        metadata = waveform.metadata()
+
+        self.assertEqual(metadata["enabled_channels"], [0, 2])
+        self.assertEqual(metadata["markers"][-1], {"kind": "start", "sample_index": 3})
+        self.assertEqual(metadata["acceleration"], {
+            "available": False,
+            "received_samples": 0,
+        })
+        self.assertNotIn("time_s", metadata)
+        self.assertNotIn("channels", metadata)
+
+    def test_append_returns_absolute_indices_independent_of_rolling_window(self):
+        waveform = WaveformService(
+            sample_rate=2,
+            window_seconds=1,
+            channel_indices=(0,),
+            apply_filter=False,
+        )
+
+        self.assertEqual(waveform.append(batch([1.0, 2.0], 10)), 0)
+        self.assertEqual(waveform.append(batch([3.0, 4.0, 5.0], 12)), 2)
+        self.assertEqual(
+            waveform.append_acc(AccBatch(
+                axes=np.array([[1, 2], [3, 4], [5, 6]], dtype=np.int16),
+                received_perf_ns=20,
+            )),
+            0,
+        )
+        self.assertEqual(
+            waveform.append_acc(AccBatch(
+                axes=np.array([[7], [8], [9]], dtype=np.int16),
+                received_perf_ns=21,
+            )),
+            2,
+        )
+
+        waveform.reset()
+
+        self.assertEqual(waveform.append(batch([6.0], 30)), 0)
+        self.assertEqual(
+            waveform.append_acc(AccBatch(
+                axes=np.array([[10], [11], [12]], dtype=np.int16),
+                received_perf_ns=31,
+            )),
+            0,
+        )
+
+    def test_display_filter_range_can_change_without_replacing_samples(self):
+        sample_rate = 250
+        time_s = np.arange(sample_rate, dtype=float) / sample_rate
+        five_hz = np.sin(2 * np.pi * 5 * time_s)
+        fifty_hz = np.sin(2 * np.pi * 50 * time_s)
+        values = five_hz + fifty_hz
+        waveform = WaveformService(
+            sample_rate=sample_rate,
+            window_seconds=1,
+            channel_indices=(0,),
+        )
+        waveform.append(ExgBatch(
+            sensor_ticks=np.arange(sample_rate, dtype=np.uint64),
+            counters=(np.arange(sample_rate) % 250 + 1).astype(np.uint8),
+            channels=np.vstack([values, np.zeros((3, sample_rate))]),
+            received_perf_ns=10,
+        ))
+
+        low_band = np.asarray(waveform.snapshot()["channels"]["CH1"])
+        waveform.set_filter_range(20, 100)
+        high_band = np.asarray(waveform.snapshot()["channels"]["CH1"])
+
+        self.assertGreater(abs(low_band @ five_hz), 5 * abs(low_band @ fifty_hz))
+        self.assertGreater(abs(high_band @ fifty_hz), 5 * abs(high_band @ five_hz))
+        self.assertEqual(waveform.filter_low_hz, 20.0)
+        self.assertEqual(waveform.filter_high_hz, 100.0)
+
+    def test_display_filter_rejects_invalid_or_unrepresentable_ranges(self):
+        waveform = WaveformService()
+
+        for low_hz, high_hz in ((0, 40), (40, 40), (50, 20), (20, 125)):
+            with self.subTest(low_hz=low_hz, high_hz=high_hz):
+                with self.assertRaisesRegex(ValueError, "display filter"):
+                    waveform.set_filter_range(low_hz, high_hz)
+
     def test_accelerometer_uses_independent_50_hz_rolling_window(self):
         waveform = WaveformService(window_seconds=1, apply_filter=False)
         waveform.append_acc(AccBatch(

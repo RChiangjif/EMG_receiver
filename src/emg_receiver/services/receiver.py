@@ -8,7 +8,12 @@ from typing import Any
 
 import numpy as np
 
-from emg_receiver.core.models import AccBatch, ExgBatch
+from emg_receiver.core.models import (
+    AccBatch,
+    ExgBatch,
+    IndexedAccBatch,
+    IndexedExgBatch,
+)
 from emg_receiver.core.protocol import (
     AccDataFrame,
     DataFrame,
@@ -21,8 +26,11 @@ from emg_receiver.core.protocol import (
 )
 from emg_receiver.core.time_sync import (
     AmbiguousTickGap,
+    ClockFit,
+    PacketClockEstimator,
     SyncConfig,
     TickUnwrapper,
+    anchor_epoch_ns,
     expand_packet_ticks,
 )
 from emg_receiver.core.waveform import WaveformService
@@ -43,6 +51,8 @@ class ReceiverStatus:
     packet_count: int = 0
     sample_count: int = 0
     counter_gaps: int = 0
+    sync_attempt_count: int = 0
+    sync_success_count: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,10 +81,21 @@ class ReceiverService:
         self.status = ReceiverStatus()
         self.parser = NUSStreamParser()
         self.tick_unwrapper = TickUnwrapper(sync_config.sensor_tick_hz)
-        self.time_sync = TimeSyncRuntime(sync_config, self.tick_unwrapper)
+        # Data packets and SY01/SR01 replies are independent streams. Sharing
+        # an unwrapper makes BLE delivery order look like a device clock fault.
+        self.time_sync = TimeSyncRuntime(sync_config)
+        self.packet_clock = PacketClockEstimator(sync_config.sensor_tick_hz)
+        before_ns = time.perf_counter_ns()
+        epoch_ns = time.time_ns()
+        after_ns = time.perf_counter_ns()
+        self.display_epoch_anchor = (
+            epoch_ns,
+            (before_ns + after_ns) // 2,
+        )
         self.epoch_anchor: tuple[int, int] | None = None
         self._last_counter: int | None = None
         self._last_tick: int | None = None
+        self._last_packet_span: int | None = None
         self._stop_event = asyncio.Event()
         self._runner: asyncio.Task[None] | None = None
         self._recording_sync_task: asyncio.Task[None] | None = None
@@ -131,9 +152,10 @@ class ReceiverService:
         await self._cancel_warmup_sync()
         await self._cancel_recording_sync()
         self.waveform.reset()
+        self.bus.publish("waveform.reset", None)
         self.status = ReceiverStatus(state="reconnecting")
         self._publish_status()
-        self.bus.publish("waveform.snapshot", self.waveform.snapshot())
+        self.bus.publish("waveform.status", self.waveform.metadata())
         if managed:
             self._stop_event.set()
             await self.connection.disconnect()
@@ -152,14 +174,14 @@ class ReceiverService:
         await self._cancel_warmup_sync()
         if self._recording_sync_task is not None and not self._recording_sync_task.done():
             return
-        if self.connection.client is None or not self.time_sync.ready:
+        if self.connection.client is None:
             return
         self._recording_sync_task = asyncio.create_task(self._background_sync_loop())
 
     async def stop_recording_sync(self) -> None:
         await self._cancel_recording_sync()
         client = self.connection.client
-        if client is None or not self.time_sync.ready:
+        if client is None:
             return
         burst_id = self._next_burst_id
         self._next_burst_id += 1
@@ -168,10 +190,11 @@ class ReceiverService:
             count=self.time_sync.config.final_exchanges,
             burst_id=burst_id,
         )
+        self._update_clock_status()
 
     async def _background_sync_loop(self) -> None:
         try:
-            while self.connection.client is not None and self.time_sync.ready:
+            while self.connection.client is not None:
                 await asyncio.sleep(self.time_sync.config.background_interval_s)
                 client = self.connection.client
                 if client is None:
@@ -183,6 +206,7 @@ class ReceiverService:
                     count=self.time_sync.config.background_exchanges,
                     burst_id=burst_id,
                 )
+                self._update_clock_status()
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -213,49 +237,53 @@ class ReceiverService:
         await self._cancel_warmup_sync()
         self.parser.reset()
         self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
-        self.time_sync.reset(self.tick_unwrapper)
+        self.time_sync.reset()
+        self.packet_clock.reset()
         self._last_counter = None
         self._last_tick = None
-        self.waveform.reset()
+        self._last_packet_span = None
         self.status = ReceiverStatus(state="synchronizing")
         device = self.connection.device
         self.status.device_id = str(getattr(device, "address", "")) or None
         self.status.device_name = getattr(device, "name", None)
+        # Preserve exg_program2's legacy start handshake: firmware leaves
+        # WAITTING_CONNECT_STAT only after accepting CMD_UPDATE_DATETIME.
         await self._write_datetime(client)
         if self.datetime_settle_seconds:
             await asyncio.sleep(self.datetime_settle_seconds)
+
+    async def _write_datetime(self, client) -> None:
+        command = build_datetime_command(datetime.now())
+        try:
+            await client.write_gatt_char(RX_UUID, command, response=True)
+        except Exception:
+            await client.write_gatt_char(RX_UUID, command, response=False)
 
     async def _establish_sync(self, client) -> None:
         before_ns = time.perf_counter_ns()
         epoch_ns = time.time_ns()
         after_ns = time.perf_counter_ns()
         self.epoch_anchor = (epoch_ns, (before_ns + after_ns) // 2)
-        await self.time_sync.run_burst(
-            client,
-            count=self.time_sync.config.initial_exchanges,
-            burst_id=0,
-        )
-        self.status.clock_ready = self.time_sync.ready
-        self.status.state = "connected" if self.time_sync.ready else "sync_error"
-        if not self.time_sync.ready:
-            self.status.last_error = "Initial clock synchronization failed"
+        self.display_epoch_anchor = self.epoch_anchor
+        # BLE/data readiness does not depend on clock exchange availability.
+        # The burst runs in the background and upgrades clock_ready when any
+        # valid SR01 reply arrives.
+        self.status.state = "connected"
         self._publish_status()
-        if self.time_sync.ready and not self.waveform.ready:
-            self._warmup_sync_task = asyncio.create_task(
-                self._warmup_sync_loop(client)
-            )
+        self._warmup_sync_task = asyncio.create_task(self._warmup_sync_loop(client))
 
     async def _warmup_sync_loop(self, client) -> None:
         try:
-            while (
-                self.connection.client is client
-                and self.time_sync.ready
-                and not self.waveform.ready
-            ):
+            await self.time_sync.run_burst(
+                client,
+                count=self.time_sync.config.initial_exchanges,
+                burst_id=0,
+            )
+            self._update_clock_status()
+            while self.connection.client is client and not self.waveform.ready:
                 await asyncio.sleep(self.time_sync.config.background_interval_s)
                 if (
                     self.connection.client is not client
-                    or not self.time_sync.ready
                     or self.waveform.ready
                 ):
                     break
@@ -266,18 +294,12 @@ class ReceiverService:
                     count=self.time_sync.config.background_exchanges,
                     burst_id=burst_id,
                 )
+                self._update_clock_status()
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self.status.last_error = f"Warm-up clock sync: {error}"
             self._publish_status()
-
-    async def _write_datetime(self, client) -> None:
-        command = build_datetime_command(datetime.now())
-        try:
-            await client.write_gatt_char(RX_UUID, command, response=True)
-        except Exception:
-            await client.write_gatt_char(RX_UUID, command, response=False)
 
     def handle_notification(self, _sender, data: bytearray | bytes) -> None:
         received_perf_ns = time.perf_counter_ns()
@@ -295,10 +317,24 @@ class ReceiverService:
                     self.status.last_error = str(error)
                     self._publish_status()
                     continue
-                self.waveform.append_acc(batch)
+                first_sample_index = self.waveform.append_acc(batch)
                 self.bus.publish("acc.samples", batch)
-                if self.bus.has_subscribers("waveform.snapshot"):
-                    self.bus.publish("waveform.snapshot", self.waveform.snapshot())
+                self.bus.publish(
+                    "waveform.acc",
+                    IndexedAccBatch(
+                        first_sample_index,
+                        batch,
+                        anchor_epoch_ns(
+                            self.display_epoch_anchor[0],
+                            self.display_epoch_anchor[1],
+                            batch.received_perf_ns
+                            - (batch.sample_count - 1)
+                            * 1_000_000_000
+                            // self.waveform.acc_sample_rate,
+                        ),
+                    ),
+                )
+                self.bus.publish("waveform.status", self.waveform.metadata())
                 continue
             if not isinstance(message, DataFrame):
                 continue
@@ -310,16 +346,32 @@ class ReceiverService:
                     tuple(int(value) for value in decoded.counters),
                     self.tick_unwrapper,
                     message.received_perf_ns,
+                    validate_host_time=False,
                 )
                 if self._last_tick is not None and ticks[0] <= self._last_tick:
                     raise ValueError("out-of-order sensor tick")
-                if (
+                counter_gap = (
                     self._last_counter is not None
                     and int(decoded.counters[0]) != self._last_counter % 250 + 1
-                ):
+                )
+                packet_span = ticks[-1] - ticks[0]
+                tick_gap = (
+                    self._last_tick is not None
+                    and self._last_packet_span is not None
+                    and ticks[0] - self._last_tick
+                    > 1.5 * max(packet_span, self._last_packet_span) / 12
+                )
+                if counter_gap or tick_gap:
                     self.status.counter_gaps += 1
+                    # Reconnects can begin with stale queued frames followed by
+                    # one torn transition packet and a large jump to live data.
+                    # Rebuild packet timing from the live side of that boundary,
+                    # but keep the live waveform and its completed warm-up.
+                    self.packet_clock.reset()
                 self._last_tick = ticks[-1]
                 self._last_counter = int(decoded.counters[-1])
+                self._last_packet_span = packet_span
+                self.packet_clock.add(ticks[-1], message.received_perf_ns)
                 batch = ExgBatch(
                     sensor_ticks=np.asarray(ticks, dtype=np.uint64),
                     counters=decoded.counters,
@@ -327,19 +379,34 @@ class ReceiverService:
                     received_perf_ns=message.received_perf_ns,
                 )
             except AmbiguousTickGap as error:
-                self._invalidate_clock(str(error))
+                # Reject only the malformed/ambiguous packet. Clock exchange
+                # failures and packet timing must never tear down a BLE link.
+                self.status.last_error = str(error)
+                self._publish_status()
                 continue
             except ValueError as error:
                 self.status.last_error = str(error)
                 self._publish_status()
                 continue
+            self.status.last_error = None
             self.status.protocol_ready = True
             self.status.packet_count += 1
             self.status.sample_count += batch.sample_count
-            self.waveform.append(batch)
+            first_sample_index = self.waveform.append(batch)
             self.bus.publish("exg.samples", batch)
-            if self.bus.has_subscribers("waveform.snapshot"):
-                self.bus.publish("waveform.snapshot", self.waveform.snapshot())
+            self.bus.publish(
+                "waveform.exg",
+                IndexedExgBatch(
+                    first_sample_index,
+                    batch,
+                    anchor_epoch_ns(
+                        self.display_epoch_anchor[0],
+                        self.display_epoch_anchor[1],
+                        self.clock_fit().pc_ns(int(batch.sensor_ticks[0])),
+                    ),
+                ),
+            )
+            self.bus.publish("waveform.status", self.waveform.metadata())
             if self.sessions is not None and self.sessions.state == "recording":
                 try:
                     self.sessions.record_batch(batch)
@@ -387,22 +454,22 @@ class ReceiverService:
         except RuntimeError:
             pass
 
-    def _invalidate_clock(self, reason: str) -> None:
-        self.status.state = "sync_error"
-        self.status.protocol_ready = False
-        self.status.clock_ready = False
-        self.status.last_error = reason
-        self.time_sync.ready = False
-        self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
-        self.time_sync.tick_unwrapper = self.tick_unwrapper
-        self._last_counter = None
-        self._last_tick = None
+    def _update_clock_status(self) -> None:
+        self.status.clock_ready = self.time_sync.ready
+        self.status.sync_attempt_count = self.time_sync.attempt_count
+        self.status.sync_success_count = self.time_sync.success_count
+        if self.status.state not in {"disconnected", "connecting", "reconnecting", "stopped"}:
+            self.status.state = "connected"
         self._publish_status()
-        self._schedule_interrupt(reason)
-        try:
-            asyncio.get_running_loop().create_task(self.connection.disconnect())
-        except RuntimeError:
-            pass
+
+    def clock_fit(self) -> ClockFit:
+        """Prefer SY01/SR01, falling back to packet tick/arrival regression."""
+        if self.time_sync.ready:
+            try:
+                return self.time_sync.fit()
+            except ValueError:
+                pass
+        return self.packet_clock.fit()
 
     async def _interrupt_recording(self, reason: str) -> None:
         await self.interrupt_recording(reason)
@@ -416,7 +483,7 @@ class ReceiverService:
             and self.epoch_anchor is not None
         ):
             try:
-                clock_fit = self.time_sync.fit()
+                clock_fit = self.clock_fit()
             except ValueError:
                 return
             await self.sessions.interrupt(

@@ -57,7 +57,31 @@ export function colorForLabel(label, palette = {}) {
   return `hsl(${hash % 360} 62% 58%)`;
 }
 
-export function createCategoricalTimeline({ root, title, palette = {} }) {
+export function categoricalRuns(samples) {
+  const runs = [];
+  (Array.isArray(samples) ? samples : []).forEach((sample) => {
+    if (!Number.isFinite(sample?.timestampMs)) return;
+    const label = normalizedLabel(sample.label);
+    const latest = runs.at(-1);
+    if (latest?.label === label) {
+      latest.lastTimestampMs = sample.timestampMs;
+      return;
+    }
+    runs.push({
+      label,
+      firstTimestampMs: sample.timestampMs,
+      lastTimestampMs: sample.timestampMs,
+    });
+  });
+  return runs;
+}
+
+export function createCategoricalTimeline({
+  root,
+  title,
+  palette = {},
+  nowMs = () => Date.now(),
+}) {
   if (!root?.ownerDocument) throw new TypeError('chart root is required');
   const document = root.ownerDocument;
   const heading = document.createElement('h3');
@@ -81,7 +105,9 @@ export function createCategoricalTimeline({ root, title, palette = {} }) {
   const context = canvas.getContext('2d');
   const view = document.defaultView || globalThis;
   let samples = [];
+  let recordingStartMs = null;
   let destroyed = false;
+  let frameId = null;
 
   function renderLegend() {
     const labels = [...new Set(samples.map((sample) => sample.label))];
@@ -117,27 +143,44 @@ export function createCategoricalTimeline({ root, title, palette = {} }) {
     context.fillStyle = '#151a20';
     context.fillRect(left, top, plotWidth, bottom - top);
     if (samples.length) {
-      const end = samples.at(-1).timestampMs;
+      const end = nowMs();
       const start = end - 5000;
-      samples.forEach((sample, index) => {
-        const previous = samples[index - 1];
-        const next = samples[index + 1];
-        const bandStart = previous
-          ? (previous.timestampMs + sample.timestampMs) / 2
-          : start;
-        const bandEnd = next
-          ? (sample.timestampMs + next.timestampMs) / 2
-          : end;
-        const x = left + Math.max(0, bandStart - start) / 5000 * plotWidth;
-        const endX = left + Math.min(5000, Math.max(0, bandEnd - start)) / 5000 * plotWidth;
-        context.fillStyle = colorForLabel(sample.label, palette);
-        context.fillRect(x, top, Math.max(0, endX - x), bottom - top);
+      const runs = categoricalRuns(samples);
+      runs.forEach((run, index) => {
+        const next = runs[index + 1];
+        const runStartMs = Math.max(start, run.firstTimestampMs);
+        const runEndMs = Math.min(end, next?.firstTimestampMs ?? run.lastTimestampMs);
+        if (runEndMs < start || runStartMs > end) return;
+        const x = Math.round(
+          left + (runStartMs - start) / 5000 * plotWidth,
+        );
+        const nextX = Math.round(
+          left + (runEndMs - start) / 5000 * plotWidth,
+        );
+        context.fillStyle = colorForLabel(run.label, palette);
+        context.fillRect(x, top, Math.max(1, nextX - x), bottom - top);
       });
+    }
+    const end = nowMs();
+    const start = end - 5000;
+    if (recordingStartMs >= start && recordingStartMs <= end) {
+      const markerX = left + (recordingStartMs - start) / 5000 * plotWidth;
+      context.strokeStyle = '#ff5c5c';
+      context.lineWidth = 2 * ratio;
+      context.beginPath();
+      context.moveTo(markerX, top);
+      context.lineTo(markerX, bottom);
+      context.stroke();
     }
     context.fillStyle = '#8d98a3';
     context.font = `${10 * ratio}px ui-monospace, monospace`;
     context.fillText('-5 S', left, height - 7 * ratio);
     context.fillText('NOW', right - 23 * ratio, height - 7 * ratio);
+  }
+
+  function animate() {
+    draw();
+    frameId = view.requestAnimationFrame(animate);
   }
 
   function update(prediction) {
@@ -172,12 +215,22 @@ export function createCategoricalTimeline({ root, title, palette = {} }) {
     view.addEventListener('resize', resizeListener);
   }
   draw();
+  if (typeof view.requestAnimationFrame === 'function'
+    && typeof view.cancelAnimationFrame === 'function') {
+    frameId = view.requestAnimationFrame(animate);
+  }
 
   return {
     update,
+    markRecordingStart(timestampMs) {
+      recordingStartMs = timestampMs;
+      draw();
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (frameId !== null) view.cancelAnimationFrame(frameId);
+      frameId = null;
       if (observer) observer.disconnect();
       if (resizeListener && typeof view.removeEventListener === 'function') {
         view.removeEventListener('resize', resizeListener);

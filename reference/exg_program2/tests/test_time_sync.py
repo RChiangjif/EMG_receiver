@@ -1,0 +1,93 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from time_sync import (AmbiguousTickGap, NoSyncObservations, SyncObservation,
+                       TickUnwrapper, anchor_epoch_ns, expand_packet_ticks,
+                       fit_clock, load_sync_config)
+
+
+class TimeSyncTests(unittest.TestCase):
+    def test_packet_crosses_24_bit_wrap(self):
+        clock = TickUnwrapper()
+        first = (1 << 24) - 800
+        ticks = expand_packet_ticks(first, 773, tuple(range(1, 14)), clock, 100)
+        self.assertEqual((ticks[0], ticks[-1]), (first, (1 << 24) + 773))
+        self.assertTrue(all(a < b for a, b in zip(ticks, ticks[1:])))
+        self.assertEqual(clock.project(900, 200), (1 << 24) + 900)
+
+    def test_lost_epoch_and_invalid_packet(self):
+        clock = TickUnwrapper()
+        clock.project(10, 0)
+        with self.assertRaises(AmbiguousTickGap):
+            clock.project(20, 257_000_000_000)
+        reset_clock = TickUnwrapper()
+        reset_clock.project(100_000, 0)
+        with self.assertRaises(AmbiguousTickGap):
+            reset_clock.project(1_000, 1_000_000_000)
+        with self.assertRaises(ValueError):
+            expand_packet_ticks(100, 200, (1,) * 13, TickUnwrapper(), 0)
+        with self.assertRaises(AmbiguousTickGap):
+            expand_packet_ticks(100, 100 + (1 << 23), tuple(range(1, 14)), TickUnwrapper(), 0)
+
+    def test_packet_interpolation_does_not_assume_250_hz(self):
+        ticks = expand_packet_ticks(1_000, 2_638, tuple(range(1, 14)), TickUnwrapper(), 0)
+        self.assertEqual(len(ticks), 13)
+        self.assertEqual((ticks[0], ticks[-1]), (1_000, 2_638))
+        self.assertEqual(ticks[6] - ticks[0], 819)
+
+    def test_low_rtt_fit_and_epoch_anchor(self):
+        base = 1_000_000_000_000
+        observations = []
+        for burst, seconds in enumerate((0, 120, 240)):
+            for index, extra_latency in enumerate((100_000, 20_000_000, 40_000_000, 60_000_000)):
+                tick = seconds * 32768 + index * 32768
+                pc = base + tick * 30_518
+                observations.append(SyncObservation(index, pc - 1_000_000,
+                                                    tick, tick, pc + 1_000_000 + extra_latency,
+                                                    burst))
+        fit = fit_clock(observations, .25)
+        self.assertEqual(fit.accepted_count, 3)
+        self.assertAlmostEqual(fit.ns_per_tick, 30_518, delta=1)
+        self.assertAlmostEqual(fit.pc_ns(120 * 32768), base + 120 * 32768 * 30_518,
+                               delta=100_000)
+        self.assertEqual(anchor_epoch_ns(5_000, 2_000, 2_100), 5_100)
+        with self.assertRaises(NoSyncObservations):
+            fit_clock([], .25)
+
+    def test_configured_tick_rate_changes_wrap_limit_and_fit(self):
+        clock = TickUnwrapper(1_000_000)
+        clock.project(100, 0)
+        with self.assertRaises(AmbiguousTickGap):
+            clock.project(200, 9_000_000_000)
+        observation = SyncObservation(1, 900_000_000, 1_000_000, 1_000_000,
+                                      1_100_000_000, 0)
+        fit = fit_clock([observation], 1, 1_000_000)
+        self.assertEqual(fit.pc_ns(1_000_001) - fit.pc_ns(1_000_000), 1_000)
+
+    def test_fit_preserves_observed_pc_clock_rate(self):
+        observations = []
+        for burst, seconds in enumerate((0, 60, 120)):
+            tick = seconds * 32768
+            pc = 1_000_000_000_000 + round(seconds * 1_083_000_000)
+            observations.append(SyncObservation(burst, pc - 1_000_000, tick,
+                                                tick, pc + 1_000_000, burst))
+        fit = fit_clock(observations, 1)
+        self.assertAlmostEqual(fit.skew_ppm, 83_000, delta=1)
+        self.assertEqual(fit.pc_ns(120 * 32768), 1_129_960_000_000)
+
+    def test_config_validation(self):
+        config = load_sync_config(Path(__file__).resolve().parents[1] / "sync_config.yaml")
+        self.assertEqual(config.initial_exchanges, 24)
+        with tempfile.TemporaryDirectory() as directory:
+            bad = Path(directory) / "bad.yaml"
+            bad.write_text("initial_exchanges: true\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_sync_config(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
