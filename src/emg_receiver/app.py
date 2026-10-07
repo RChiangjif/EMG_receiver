@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+import json
 import logging
 from pathlib import Path
 import time
@@ -11,11 +12,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from emg_receiver.config import validate_settings
+from emg_receiver.review import ReviewService
+from emg_receiver.review_models import ReviewModelService
 from emg_receiver.web.waveform_stream import LiveWaveformEncoder
 
 
@@ -43,6 +46,7 @@ class RuntimeServices:
     settings_store: Any = None
     auto_plugins: tuple[str, ...] = ("camera",)
     plugin_retry_delay: float = 2.0
+    model_artifacts_root: Path | None = None
 
     def snapshot(self) -> dict[str, Any]:
         active = self.sessions.active
@@ -187,6 +191,11 @@ class LoopbackGuardMiddleware:
 
 def create_app(services: RuntimeServices) -> FastAPI:
     static_directory = Path(__file__).with_name("web") / "static"
+    review = ReviewService(services.sessions.sessions_root)
+    artifacts_root = services.model_artifacts_root or (
+        Path(__file__).resolve().parents[2] / "demo_model" / "artifacts"
+    )
+    review_models = ReviewModelService(services.bus, review, artifacts_root)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -205,6 +214,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         try:
             yield
         finally:
+            await review_models.shutdown()
             for task in plugin_tasks:
                 task.cancel()
             if plugin_tasks:
@@ -225,6 +235,8 @@ def create_app(services: RuntimeServices) -> FastAPI:
                 await services.receiver.stop()
 
     app = FastAPI(title="EMG Receiver", version="1.0", lifespan=lifespan)
+    app.state.review_models = review_models
+    app.state.review_service = review
     app.add_middleware(LoopbackGuardMiddleware)
     app.mount("/static", StaticFiles(directory=static_directory), name="static")
 
@@ -235,6 +247,51 @@ def create_app(services: RuntimeServices) -> FastAPI:
     @app.get("/api/v1/state")
     async def state():
         return services.snapshot()
+
+    @app.get("/api/v1/review/sessions")
+    async def review_sessions():
+        return review.list_sessions()
+
+    @app.get("/api/v1/review/sessions/{session_key}")
+    async def review_session(session_key: str):
+        try:
+            payload = await asyncio.to_thread(review.load_session, session_key)
+            content = await asyncio.to_thread(
+                json.dumps, payload, separators=(",", ":"),
+            )
+            return Response(content=content, media_type="application/json")
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="review session not found") from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/api/v1/review/sessions/{session_key}/video")
+    async def review_video(session_key: str):
+        try:
+            path = await asyncio.to_thread(review.playable_video_path, session_key)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="review session not found") from error
+        return FileResponse(path, media_type="video/mp4")
+
+    @app.get("/api/v1/review/models")
+    async def review_model_list():
+        return review_models.list_models()
+
+    @app.put("/api/v1/review/models/{model_id}/state")
+    async def review_model_state(model_id: str, request: PluginStateRequest):
+        try:
+            return await review_models.set_enabled(model_id, request.enabled)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @app.get("/api/v1/review/sessions/{session_key}/models/{model_id}")
+    async def review_model_replay(session_key: str, model_id: str):
+        try:
+            return await review_models.replay(session_key, model_id)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/api/v1/ble/devices")
     async def devices():
@@ -405,7 +462,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         await websocket.accept()
         events = BrowserEventMux(
             services.bus,
-            browser_event_streams(services.plugins),
+            (*browser_event_streams(services.plugins), *review_models.event_streams()),
         )
         event_task: asyncio.Task | None = None
         client_task: asyncio.Task | None = None

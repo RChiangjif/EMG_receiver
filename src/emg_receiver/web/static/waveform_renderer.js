@@ -73,7 +73,7 @@ function canvasGeometry(canvas, ratio) {
   };
 }
 
-function drawBackground(context, geometry, ratio, labels) {
+function drawBackground(context, geometry, ratio, labels, relativeStartSeconds = -5) {
   const { left, right, top, bottom, width, height, plotWidth, centerY } = geometry;
   context.clearRect(0, 0, width, height);
   context.strokeStyle = '#222a32';
@@ -86,7 +86,7 @@ function drawBackground(context, geometry, ratio, labels) {
     context.stroke();
     context.fillStyle = '#8d98a3';
     context.font = `${10 * ratio}px ui-monospace, monospace`;
-    context.fillText((-5 + step).toFixed(1), x - 10 * ratio, height - 9 * ratio);
+    context.fillText((relativeStartSeconds + step).toFixed(1), x - 10 * ratio, height - 9 * ratio);
   }
   context.beginPath();
   context.moveTo(left, centerY);
@@ -121,6 +121,7 @@ export class WaveformRenderer {
     this.devicePixelRatio = devicePixelRatio;
     this.now = now;
     this.metadata = { markers: [], saturated_channels: [] };
+    this.reviewPlayheadMs = null;
     this._backgrounds = new WeakMap();
     this.loop = new FrameLoop({
       draw: () => this.render(),
@@ -140,6 +141,23 @@ export class WaveformRenderer {
     this.metadata = metadata;
   }
 
+  setReviewPlayhead(playheadMs) {
+    this.reviewPlayheadMs = Number(playheadMs);
+    this._backgrounds = new WeakMap();
+  }
+
+  setLiveMode() {
+    this.reviewPlayheadMs = null;
+    this._backgrounds = new WeakMap();
+  }
+
+  timeRange(nowMs = this.now()) {
+    if (Number.isFinite(this.reviewPlayheadMs)) {
+      return { startMs: this.reviewPlayheadMs - 2500, endMs: this.reviewPlayheadMs + 2500 };
+    }
+    return { startMs: nowMs - 5000, endMs: nowMs };
+  }
+
   start() { this.loop.start(); }
 
   stop() { this.loop.stop(); }
@@ -153,14 +171,15 @@ export class WaveformRenderer {
 
   _background(canvas, labels, ratio) {
     const geometry = canvasGeometry(canvas, ratio);
-    const key = `${geometry.width}:${geometry.height}:${labels.map((item) => item.text).join(':')}`;
+    const relativeStartSeconds = Number.isFinite(this.reviewPlayheadMs) ? -2.5 : -5;
+    const key = `${geometry.width}:${geometry.height}:${relativeStartSeconds}:${labels.map((item) => item.text).join(':')}`;
     let cached = this._backgrounds.get(canvas);
     if (cached?.key === key) return { ...cached, geometry };
     const background = canvas.ownerDocument?.createElement?.('canvas');
     if (!background) return { background: null, geometry, key };
     background.width = geometry.width;
     background.height = geometry.height;
-    drawBackground(background.getContext('2d'), geometry, ratio, labels);
+    drawBackground(background.getContext('2d'), geometry, ratio, labels, relativeStartSeconds);
     cached = { background, key };
     this._backgrounds.set(canvas, cached);
     return { ...cached, geometry };
@@ -171,7 +190,13 @@ export class WaveformRenderer {
     const { background, geometry } = this._background(canvas, labels, ratio);
     context.clearRect(0, 0, geometry.width, geometry.height);
     if (background) context.drawImage(background, 0, 0);
-    else drawBackground(context, geometry, ratio, labels);
+    else drawBackground(
+      context,
+      geometry,
+      ratio,
+      labels,
+      Number.isFinite(this.reviewPlayheadMs) ? -2.5 : -5,
+    );
     return { context, geometry };
   }
 
@@ -182,9 +207,9 @@ export class WaveformRenderer {
   }
 
   _sourceX(geometry, timestampNs, nowMs) {
-    const ageMs = nowMs - this._timestampMs(timestampNs);
-    return geometry.right
-      - ageMs / (this.store.windowSeconds * 1000) * geometry.plotWidth;
+    const { startMs, endMs } = this.timeRange(nowMs);
+    return geometry.left
+      + (this._timestampMs(timestampNs) - startMs) / (endMs - startMs) * geometry.plotWidth;
   }
 
   _drawRing(context, geometry, ring, timestampRing, color, scale, nowMs) {
@@ -193,13 +218,37 @@ export class WaveformRenderer {
     const amplitude = Math.max(1, (geometry.bottom - geometry.top) / 2 - 6 * ratio);
     let drawing = false;
     let previousTimestampNs = null;
+    const sampleRate = timestampRing === this.store.accTimestampRing
+      ? this.store.accSampleRate
+      : this.store.exgSampleRate;
     const expectedIntervalNs = BigInt(Math.round(
-      this.store.windowSeconds * 1_000_000_000 / ring.capacity,
+      1_000_000_000 / (sampleRate || (ring.capacity / this.store.windowSeconds)),
     ));
     context.strokeStyle = color;
     context.lineWidth = ratio;
     context.beginPath();
-    for (let ordinal = 0; ordinal < ring.length; ordinal += 1) {
+    let first = 0;
+    let last = ring.length;
+    if (this.store.recorded && timestampRing === this.store.exgTimestampRing) {
+      const { startMs, endMs } = this.timeRange(nowMs);
+      const lowerBound = (targetMs, includeEqual) => {
+        let low = 0;
+        let high = ring.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          const timestampMs = this._timestampMs(timestampRing.at(middle));
+          if (timestampMs < targetMs || (!includeEqual && timestampMs === targetMs)) {
+            low = middle + 1;
+          } else {
+            high = middle;
+          }
+        }
+        return low;
+      };
+      first = lowerBound(startMs, true);
+      last = lowerBound(endMs, false);
+    }
+    for (let ordinal = first; ordinal < last; ordinal += 1) {
       const value = ring.at(ordinal);
       const timestampNs = timestampRing.at(ordinal);
       const valid = ring.isValidAt(ordinal)

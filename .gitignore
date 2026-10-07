@@ -1,4 +1,5 @@
 .venv/
+*.egg-info/
 __pycache__/
 *.py[cod]
 .vscode/
@@ -14,6 +15,7 @@ emg_receiver.yaml
 # Large local firmware archive retained only for protocol/device reference
 reference/firmware/
 training_data/
+demo_model/artifacts/
 
 # Recorded EMG and camera data must stay local
 data/

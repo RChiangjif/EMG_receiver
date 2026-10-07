@@ -106,6 +106,7 @@ export function createCategoricalTimeline({
   const view = document.defaultView || globalThis;
   let samples = [];
   let recordingStartMs = null;
+  let reviewPlayheadMs = null;
   let destroyed = false;
   let frameId = null;
 
@@ -143,7 +144,7 @@ export function createCategoricalTimeline({
     context.fillStyle = '#151a20';
     context.fillRect(left, top, plotWidth, bottom - top);
     if (samples.length) {
-      const end = nowMs();
+      const end = Number.isFinite(reviewPlayheadMs) ? reviewPlayheadMs + 2500 : nowMs();
       const start = end - 5000;
       const runs = categoricalRuns(samples);
       runs.forEach((run, index) => {
@@ -161,7 +162,7 @@ export function createCategoricalTimeline({
         context.fillRect(x, top, Math.max(1, nextX - x), bottom - top);
       });
     }
-    const end = nowMs();
+    const end = Number.isFinite(reviewPlayheadMs) ? reviewPlayheadMs + 2500 : nowMs();
     const start = end - 5000;
     if (recordingStartMs >= start && recordingStartMs <= end) {
       const markerX = left + (recordingStartMs - start) / 5000 * plotWidth;
@@ -174,8 +175,8 @@ export function createCategoricalTimeline({
     }
     context.fillStyle = '#8d98a3';
     context.font = `${10 * ratio}px ui-monospace, monospace`;
-    context.fillText('-5 S', left, height - 7 * ratio);
-    context.fillText('NOW', right - 23 * ratio, height - 7 * ratio);
+    context.fillText(Number.isFinite(reviewPlayheadMs) ? '-2.5 S' : '-5 S', left, height - 7 * ratio);
+    context.fillText(Number.isFinite(reviewPlayheadMs) ? '+2.5 S' : 'NOW', right - 30 * ratio, height - 7 * ratio);
   }
 
   function animate() {
@@ -222,6 +223,14 @@ export function createCategoricalTimeline({
 
   return {
     update,
+    setReviewPlayhead(playheadMs) {
+      reviewPlayheadMs = Number(playheadMs);
+      draw();
+    },
+    setLiveMode() {
+      reviewPlayheadMs = null;
+      draw();
+    },
     markRecordingStart(timestampMs) {
       recordingStartMs = timestampMs;
       draw();

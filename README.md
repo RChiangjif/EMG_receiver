@@ -86,6 +86,28 @@ binary incremental frame，不重送整段歷史。瀏覽器以固定五秒 Type
 瀏覽器 WebSocket。瀏覽器未連線、切到背景、處理太慢或重新連線時，預覽可以丟棄
 過期畫面 batch，但不會阻塞或遺失 server 端錄製資料。
 
+## Session Review
+
+同一個 `/` 頁面上方提供 `LIVE` 與 `SESSION REVIEW` 兩個 tab。切換 tab 不會重新
+載入頁面，也不會停止 BLE、背景錄製、Live modules 或 websocket。Review 只列出已有
+camera MP4 的 `completed`／`interrupted` session，保留實際目錄名稱（包括人工加上的
+`(walking)`）；第一次開啟會選最新 session 並 muted autoplay，離開時暫停，返回時保留
+session 與播放位置。
+
+Review 的進度條與 ±5 秒控制使用 `frames.csv` 的真實 `timestamp_ns`，不是假設固定
+video FPS；seek 會先找最近 camera frame，再換算 MP4 media time。CH1–CH4 會套用該
+session 保存的 display bandpass 設定，ACC 因未錄製所以不顯示。Camera、EXG、保存的
+MediaPipe landmarks、135° Body State、既有 module CSV 與模型結果都以同一 playhead
+顯示在 `-2.5～+2.5 s`。
+
+`02 MODULES` 也會列出 `demo_model/artifacts/runs/*/models/*/model.npz` 中 checksum 驗證成功的
+registry artifacts。model ID 為 `<run-id>--<architecture>`，所以 0.5 秒與 1.0 秒的
+logistic／MLP／CNN 各版本模型可分別 ENABLE／DISABLE，也能同時執行。Live 模型結果走
+既有 EXG stream，Review 第一次要求某個 session/model 組合時做 offline replay，之後
+在 server 與 browser 都使用快取；這些 model modules 不參與錄製，也不寫 session CSV。
+Review replay 使用曾參與訓練的現有 sessions，因此是 final-model visualization，不是
+held-out evaluation。
+
 ## 診斷與重新訓練
 
 不啟動網站也能擷取 TS01／SY01／SR01、tick rate、sample rate 與原始 JSONL：
@@ -127,6 +149,9 @@ PYTHONPATH=src .venv/bin/python -m emg_receiver.cli train-hand-state \
 - `mediapipe_body_state` 使用左右膝關節的平均角度判斷 `SITTING`／`STANDING`：
   `<135°` 為 `SITTING`，`>=135°` 為 `STANDING`。
 - 多個偵測模型可以同時執行；某個選配外掛失敗不會停止 EXG 核心錄製。
+- Sit-to-stand registry model 使用 artifact 自帶的 0.5／1.0 秒 window、threshold 與
+  一秒 cooldown；timeline 的 probability 位於實際推論時間，trigger marker 位於
+  `t+100 ms`。
 
 ## 新增外掛
 

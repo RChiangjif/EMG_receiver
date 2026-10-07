@@ -246,6 +246,22 @@ test('uses the shared epoch clock as the right edge of every timeline', () => {
   assert.ok(bands.at(-1).x + bands.at(-1).width < 976);
 });
 
+test('review clock centers the plugin timeline around its playhead', () => {
+  const document = new FakeDocument();
+  const root = new FakeElement('article', document);
+  const chart = createCategoricalTimeline({ root, title: 'BODY STATE', nowMs: () => 99_000 });
+  chart.setReviewPlayhead(5_000);
+  chart.update({ timestampMs: 2_500, label: 'SITTING', confidence: null });
+  chart.update({ timestampMs: 5_000, label: 'STANDING', confidence: null });
+
+  const canvas = findByClass(root, 'plugin-chart-canvas');
+  const bands = canvas.context.fills.filter((item) => item.color !== '#151a20');
+  assert.equal(bands[0].x, 24);
+  assert.equal(bands.at(-1).x, 500);
+  chart.setLiveMode();
+  chart.destroy();
+});
+
 test('does not extend a delayed observation through the current epoch edge', () => {
   const document = new FakeDocument();
   const root = new FakeElement('article', document);

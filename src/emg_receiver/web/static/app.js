@@ -2,12 +2,24 @@ import { PluginVisualizationHost } from '/static/plugin_visualizations.js?v=2026
 import { DevelopmentReloader } from '/static/development_reload.js?v=20261006-1';
 import { DashboardStateStore } from '/static/dashboard_state.js?v=20261007-2';
 import { createCameraOverlay } from '/static/camera_overlay.js?v=20261006-1';
+import { createReviewCameraView } from '/static/review_camera_view.js?v=20261007-1';
 import {
   OneShotDiagnostic,
   WaveformStreamStore,
   decodeWaveformFrame,
 } from '/static/waveform_stream.js?v=20261006-5';
-import { WaveformRenderer } from '/static/waveform_renderer.js?v=20261006-5';
+import { WaveformRenderer } from '/static/waveform_renderer.js?v=20261007-6';
+import {
+  ReviewController,
+  createReviewWaveformStore,
+  modelModuleDetail,
+} from '/static/review_controller.js?v=20261007-5';
+import {
+  categoricalTimelineGeometry,
+  modelTimelineGeometry,
+  nearestFrameIndex,
+  riseLabelGeometry,
+} from '/static/review_timeline.js?v=20261007-2';
 
 const ui = {
   ble: document.querySelector('#ble-state'),
@@ -34,6 +46,20 @@ const ui = {
   accCanvas: document.querySelector('#acc-waveform'),
   accState: document.querySelector('#acc-state'),
   channelToggles: [...document.querySelectorAll('[data-channel-index]')],
+  liveTab: document.querySelector('#live-tab'),
+  reviewTab: document.querySelector('#review-tab'),
+  reviewControls: document.querySelector('#review-controls'),
+  reviewSession: document.querySelector('#review-session'),
+  reviewPlay: document.querySelector('#review-play'),
+  reviewBack: document.querySelector('#review-back'),
+  reviewForward: document.querySelector('#review-forward'),
+  reviewProgress: document.querySelector('#review-progress'),
+  reviewTime: document.querySelector('#review-time'),
+  reviewVideo: document.querySelector('#review-video'),
+  cameraLabelToggle: document.querySelector('#camera-label-toggle'),
+  reviewCameraToggle: document.querySelector('#review-camera-toggle'),
+  reviewModels: document.querySelector('#review-models'),
+  reviewTimelines: document.querySelector('#review-timelines'),
 };
 
 const pluginVisualizations = new PluginVisualizationHost({
@@ -47,12 +73,15 @@ const waveformRenderer = new WaveformRenderer({
 const developmentReloader = new DevelopmentReloader(() => window.location.reload());
 const dashboardStateStore = new DashboardStateStore(window.history);
 const cameraOverlay = createCameraOverlay({ canvas: ui.cameraOverlay });
+const reviewCameraView = createReviewCameraView({ body: document.body, button: ui.reviewCameraToggle });
 
 let state = null;
 let waveformStore = null;
 let cameraStreaming = false;
 let cameraStatus = null;
 let mediapipeStatus = null;
+let dashboardMode = 'live';
+let cameraLabelEnabled = true;
 const BLE_LABELS = {
   idle: 'IDLE',
   connecting: 'CONNECTING',
@@ -96,6 +125,7 @@ function render(next) {
 }
 
 function renderWaveformMetadata(waveform, receiver) {
+  if (dashboardMode === 'review') return;
   ui.samples.textContent = `${waveform.received_samples} SAMPLES`;
   const saturatedChannels = waveform.saturated_channels || [];
   if (saturatedChannels.length) {
@@ -179,6 +209,10 @@ function renderPlugins(plugins, locked) {
 }
 
 function renderCamera(plugins) {
+  if (dashboardMode === 'review') {
+    ui.cameraState.textContent = 'RECORDED · TIMESTAMP ALIGNED';
+    return;
+  }
   const camera = plugins.find((item) => item.id === 'camera');
   const gesture = plugins.find((item) => item.id === 'mediapipe_gesture');
   const bodyState = plugins.find((item) => item.id === 'mediapipe_body_state');
@@ -209,6 +243,278 @@ function renderCamera(plugins) {
     cameraOverlay.clearBody();
   }
 }
+
+function formatDuration(seconds) {
+  const value = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(value / 60);
+  const remainder = Math.floor(value % 60);
+  return `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
+}
+
+function createTimeline(title) {
+  const article = document.createElement('article');
+  article.className = 'plugin-visualization';
+  const heading = document.createElement('h3');
+  heading.className = 'plugin-chart-title';
+  heading.textContent = title;
+  const canvas = document.createElement('canvas');
+  canvas.className = 'plugin-chart-canvas';
+  article.append(heading, canvas);
+  return { article, canvas };
+}
+
+function canvasFrame(canvas) {
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(canvas.clientWidth * ratio));
+  canvas.height = Math.max(1, Math.floor(canvas.clientHeight * ratio));
+  const context = canvas.getContext('2d');
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = '#151a20';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  return { context, width: canvas.width, height: canvas.height };
+}
+
+function drawBodyStateTimeline(canvas, session, playheadNs) {
+  const { context, width, height } = canvasFrame(canvas);
+  const start = playheadNs - 2_500_000_000;
+  const end = playheadNs + 2_500_000_000;
+  const rows = session?.body_timeline || [];
+  rows.forEach((row, index) => {
+    const nextTimestamp = Number(rows[index + 1]?.timestamp_ns ?? row.timestamp_ns);
+    const left = Math.max(start, Number(row.timestamp_ns));
+    const right = Math.min(end, nextTimestamp);
+    if (right < start || left > end) return;
+    context.fillStyle = row.state === 'STANDING'
+      ? '#52d4a2' : (row.state === 'SITTING' ? '#ffc857' : '#6b7280');
+    context.fillRect(
+      (left - start) / (end - start) * width, 0,
+      Math.max(1, (right - left) / (end - start) * width), height,
+    );
+  });
+  context.strokeStyle = '#ff5c5c';
+  context.lineWidth = 2;
+  (session?.rise_timestamps_ns || []).forEach((timestamp) => {
+    if (timestamp < start || timestamp > end) return;
+    const x = (timestamp - start) / (end - start) * width;
+    context.beginPath(); context.moveTo(x, 0); context.lineTo(x, height); context.stroke();
+  });
+}
+
+function drawRiseLabelTimeline(canvas, riseTimestampsNs, playheadNs) {
+  const { context, width, height } = canvasFrame(canvas);
+  const geometry = riseLabelGeometry(riseTimestampsNs, {
+    startNs: playheadNs - 2_500_000_000,
+    endNs: playheadNs + 2_500_000_000,
+    width,
+  });
+  context.fillStyle = '#8f4545';
+  geometry.bands.forEach((band) => context.fillRect(band.x, 0, band.width, height));
+  context.strokeStyle = '#ff5c5c';
+  context.lineWidth = 2;
+  geometry.markers.forEach((x) => {
+    context.beginPath(); context.moveTo(x, 0); context.lineTo(x, height); context.stroke();
+  });
+}
+
+function drawModelTimeline(canvas, series, playheadNs) {
+  const { context, width, height } = canvasFrame(canvas);
+  if (!series) return;
+  const geometry = modelTimelineGeometry(series, {
+    startNs: playheadNs - 2_500_000_000,
+    endNs: playheadNs + 2_500_000_000,
+    width,
+    height,
+  });
+  context.strokeStyle = '#ffc857';
+  context.setLineDash([5, 4]);
+  context.beginPath(); context.moveTo(0, geometry.thresholdY); context.lineTo(width, geometry.thresholdY); context.stroke();
+  context.setLineDash([]);
+  context.strokeStyle = '#52d4a2';
+  context.beginPath();
+  geometry.probabilities.forEach((point, index) => {
+    if (index) context.lineTo(point.x, point.y); else context.moveTo(point.x, point.y);
+  });
+  context.stroke();
+  context.strokeStyle = '#ff5c5c';
+  geometry.triggers.forEach((x) => {
+    context.beginPath(); context.moveTo(x, 0); context.lineTo(x, height); context.stroke();
+  });
+}
+
+function drawRecordedPluginTimeline(canvas, rows, playheadNs) {
+  const { context, width, height } = canvasFrame(canvas);
+  const labelKey = rows.some((row) => row.gesture != null) ? 'gesture' : 'state';
+  const runs = categoricalTimelineGeometry(rows, {
+    startNs: playheadNs - 2_500_000_000,
+    endNs: playheadNs + 2_500_000_000,
+    width,
+  }, labelKey);
+  runs.forEach((run) => {
+    context.fillStyle = run.label === 'UNKNOWN' || run.label === 'OTHER'
+      ? '#6b7280' : (run.label === 'FIST' ? '#ff9f43' : '#4d96ff');
+    context.fillRect(run.x, 0, run.width, height);
+  });
+}
+
+function renderReviewTimelines() {
+  const session = reviewController.session;
+  const playhead = Number(reviewController.playheadNs || 0);
+  const items = [];
+  const draws = [];
+  if (dashboardMode === 'review' && session) {
+    if (cameraLabelEnabled) {
+      const body = createTimeline('CAMERA LABEL · 135° BODY STATE');
+      items.push(body.article);
+      draws.push(() => drawBodyStateTimeline(body.canvas, session, playhead));
+      const rise = createTimeline('CAMERA LABEL · RISING [t−100 ms, t)');
+      items.push(rise.article);
+      draws.push(() => drawRiseLabelTimeline(
+        rise.canvas, session.rise_timestamps_ns || [], playhead,
+      ));
+    }
+    Object.entries(session.plugin_timelines || {}).forEach(([pluginId, rows]) => {
+      const timeline = createTimeline(pluginId.replaceAll('_', ' ').toUpperCase());
+      items.push(timeline.article);
+      draws.push(() => drawRecordedPluginTimeline(timeline.canvas, rows, playhead));
+    });
+  }
+  reviewController.models.forEach((model) => {
+    if (!reviewController.enabledModels.has(model.model_id)) return;
+    const timeline = createTimeline(`${model.filename} · ${model.architecture.toUpperCase()}`);
+    let series = reviewController.replayFor(model.model_id);
+    if (dashboardMode === 'live') {
+      const events = reviewController.liveSeries.get(model.model_id) || [];
+      series = {
+        timestamps_ns: events.map((item) => item.timestamp_ns),
+        rising_probabilities: events.map((item) => item.rising_probability),
+        trigger_marker_timestamps_ns: events.filter((item) => item.triggered)
+          .map((item) => item.trigger_timestamp_ns),
+        threshold: model.threshold,
+      };
+    }
+    items.push(timeline.article);
+    draws.push(() => drawModelTimeline(
+      timeline.canvas,
+      series,
+      dashboardMode === 'live' ? Date.now() * 1_000_000 : playhead,
+    ));
+  });
+  ui.reviewTimelines.replaceChildren(...items);
+  draws.forEach((draw) => draw());
+}
+
+function renderReviewModels(models) {
+  ui.reviewModels.replaceChildren(...models.map((model) => {
+    const row = document.createElement('div');
+    row.className = 'plugin';
+    const text = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = model.filename;
+    const detail = document.createElement('small');
+    detail.textContent = modelModuleDetail(model);
+    text.append(name, document.createElement('br'), detail);
+    const button = document.createElement('button');
+    const enabled = reviewController.enabledModels.has(model.model_id);
+    button.textContent = enabled ? 'DISABLE' : 'ENABLE';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      await reviewController.setModelEnabled(model.model_id, !enabled);
+      renderReviewModels(models);
+      renderReviewTimelines();
+    });
+    row.append(text, button);
+    return row;
+  }));
+  renderReviewTimelines();
+}
+
+function renderReviewSession(session) {
+  if (dashboardMode !== 'review') return;
+  ui.reviewPlay.disabled = ui.reviewVideo.readyState < 1;
+  ui.reviewPlay.textContent = ui.reviewPlay.disabled
+    ? 'LOADING VIDEO…' : (ui.reviewVideo.paused ? 'PLAY' : 'PAUSE');
+  ui.reviewSession.value = session.session_key;
+  const frames = session.camera_frames || [];
+  const duration = frames.length > 1
+    ? (Number(frames.at(-1).timestamp_ns) - Number(frames[0].timestamp_ns)) / 1_000_000_000
+    : 0;
+  ui.reviewProgress.max = String(duration);
+  ui.reviewProgress.value = '0';
+  ui.samples.textContent = `${session.exg.length} RECORDED SAMPLES`;
+  ui.warmup.textContent = `${session.display_filter.low_hz}–${session.display_filter.high_hz} Hz · RECORDED DISPLAY FILTER`;
+  if (dashboardMode === 'review') waveformRenderer.setStore(createReviewWaveformStore(session));
+  renderReviewTimelines();
+}
+
+function renderReviewSessions(sessions) {
+  const selected = reviewController.sessionKey;
+  ui.reviewSession.replaceChildren(...sessions.map((item) => {
+    const option = document.createElement('option');
+    option.value = item.session_key;
+    option.textContent = `${item.session_key} · ${item.state.toUpperCase()}`;
+    return option;
+  }));
+  if (selected && sessions.some((item) => item.session_key === selected)) {
+    ui.reviewSession.value = selected;
+  }
+}
+
+function renderReviewPlayhead(playheadNs, session) {
+  if (dashboardMode !== 'review' || !session) return;
+  waveformRenderer.setReviewPlayhead(playheadNs / 1_000_000);
+  const frames = session.camera_frames || [];
+  const start = Number(frames[0]?.timestamp_ns ?? playheadNs);
+  const end = Number(frames.at(-1)?.timestamp_ns ?? playheadNs);
+  const elapsed = Math.max(0, (playheadNs - start) / 1_000_000_000);
+  const duration = Math.max(0, (end - start) / 1_000_000_000);
+  ui.reviewProgress.value = String(elapsed);
+  ui.reviewTime.textContent = `${formatDuration(elapsed)} / ${formatDuration(duration)}`;
+  const poseIndex = nearestFrameIndex(session.body_timeline || [], playheadNs);
+  cameraOverlay.setRecordedPose(poseIndex >= 0
+    ? session.body_timeline[poseIndex].pose_landmarks
+    : []);
+  renderReviewTimelines();
+}
+
+function switchDashboardMode(mode) {
+  dashboardMode = mode;
+  cameraOverlay.setMode(mode);
+  document.body.classList.toggle('review-mode', mode === 'review');
+  ui.reviewControls.hidden = mode !== 'review';
+  ui.liveTab.setAttribute('aria-selected', String(mode === 'live'));
+  ui.reviewTab.setAttribute('aria-selected', String(mode === 'review'));
+  ui.liveTab.tabIndex = mode === 'live' ? 0 : -1;
+  ui.reviewTab.tabIndex = mode === 'review' ? 0 : -1;
+  ui.reviewVideo.hidden = mode !== 'review';
+  ui.camera.hidden = mode === 'review' || !cameraStreaming;
+  if (mode === 'review') {
+    ui.cameraPlaceholder.hidden = Boolean(reviewController.session);
+    if (reviewController.session) renderReviewSession(reviewController.session);
+    else {
+      ui.reviewPlay.disabled = true;
+      ui.reviewPlay.textContent = 'LOADING VIDEO…';
+    }
+    if (reviewController.playheadNs) renderReviewPlayhead(reviewController.playheadNs, reviewController.session);
+  } else {
+    waveformRenderer.setLiveMode();
+    waveformRenderer.setStore(waveformStore);
+    if (state) {
+      renderWaveformMetadata(state.waveform, state.receiver);
+      renderCamera(state.plugins);
+    }
+  }
+  renderReviewTimelines();
+}
+
+const reviewController = new ReviewController({
+  api,
+  video: ui.reviewVideo,
+  onModeChange: switchDashboardMode,
+  onSession: renderReviewSession,
+  onSessions: renderReviewSessions,
+  onModels: renderReviewModels,
+  onPlayhead: renderReviewPlayhead,
+});
 
 async function setPlugin(id, enabled) {
   try {
@@ -270,6 +576,57 @@ ui.channelToggles.forEach((toggle) => {
 
 ui.waveformFilterForm.addEventListener('submit', updateWaveformFilter);
 
+async function activateTab(mode) {
+  try {
+    const activation = reviewController.activate(mode);
+    (mode === 'live' ? ui.liveTab : ui.reviewTab).focus();
+    await activation;
+  } catch (error) {
+    console.error('SESSION REVIEW:', error);
+  }
+}
+
+ui.liveTab.addEventListener('click', () => activateTab('live'));
+ui.reviewTab.addEventListener('click', () => activateTab('review'));
+[ui.liveTab, ui.reviewTab].forEach((tab) => {
+  tab.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      void activateTab(tab === ui.liveTab ? 'review' : 'live');
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      void activateTab(tab === ui.reviewTab ? 'live' : 'review');
+    }
+  });
+});
+ui.reviewSession.addEventListener('change', () => reviewController.selectSession(ui.reviewSession.value));
+ui.cameraLabelToggle.addEventListener('click', () => {
+  cameraLabelEnabled = !cameraLabelEnabled;
+  ui.cameraLabelToggle.textContent = cameraLabelEnabled ? 'DISABLE' : 'ENABLE';
+  renderReviewTimelines();
+});
+ui.reviewCameraToggle.addEventListener('click', () => reviewCameraView.toggle());
+ui.reviewBack.addEventListener('click', () => reviewController.skip(-5));
+ui.reviewForward.addEventListener('click', () => reviewController.skip(5));
+ui.reviewPlay.addEventListener('click', () => reviewController.togglePlayback());
+ui.reviewProgress.addEventListener('input', () => {
+  const first = Number(reviewController.session?.camera_frames?.[0]?.timestamp_ns || 0);
+  void reviewController.seek(first + Number(ui.reviewProgress.value) * 1_000_000_000);
+});
+ui.reviewVideo.addEventListener('loadedmetadata', () => {
+  reviewController.videoMetadataReady();
+  ui.reviewPlay.disabled = false;
+  ui.reviewPlay.textContent = ui.reviewVideo.paused ? 'PLAY' : 'PAUSE';
+});
+ui.reviewVideo.addEventListener('error', () => {
+  ui.reviewPlay.disabled = true;
+  ui.reviewPlay.textContent = 'VIDEO ERROR';
+  ui.cameraState.textContent = 'RECORDED VIDEO ERROR';
+});
+ui.reviewVideo.addEventListener('timeupdate', () => reviewController.syncFromVideo());
+ui.reviewVideo.addEventListener('play', () => { ui.reviewPlay.textContent = 'PAUSE'; });
+ui.reviewVideo.addEventListener('pause', () => { ui.reviewPlay.textContent = 'PLAY'; });
+
 ui.reconnect.addEventListener('click', async () => {
   ui.reconnect.disabled = true;
   ui.reconnect.textContent = 'RECONNECTING…';
@@ -319,6 +676,11 @@ function connectEvents() {
     if (!event || typeof event.type !== 'string') return;
     pluginVisualizations.dispatch(event);
     cameraOverlay.onEvent(event);
+    if (event.type.startsWith('plugin.result.sit_to_stand.')) {
+      const modelId = event.type.slice('plugin.result.sit_to_stand.'.length);
+      reviewController.onLiveModelEvent(modelId, event.payload);
+      if (dashboardMode === 'live') renderReviewTimelines();
+    }
     if (event.type === 'state.snapshot') render(event.payload);
     else if (event.type === 'waveform.status') {
       if (state) {
@@ -337,6 +699,7 @@ function connectEvents() {
         }));
         renderReceiverStatus(state.receiver, state.session.state);
         if (['connecting', 'reconnecting', 'synchronizing'].includes(state.receiver.state)) {
+          if (dashboardMode !== 'live') return;
           ui.warmup.textContent = 'RECONNECTING · WAITING FOR EXG STREAM';
           ui.warmup.classList.remove('ready');
         }
@@ -365,7 +728,7 @@ function connectWaveform() {
         if (!['hello', 'reset'].includes(control.type)) return;
         if (waveformStore) waveformStore.configure(control);
         else waveformStore = new WaveformStreamStore(control);
-        waveformRenderer.setStore(waveformStore);
+        if (dashboardMode === 'live') waveformRenderer.setStore(waveformStore);
         waveformRenderer.setMetadata(state?.waveform || {});
         waveformRenderer.render(performance.now());
         return;
@@ -377,8 +740,10 @@ function connectWaveform() {
     }
   };
   socket.onclose = () => {
-    waveformRenderer.reset();
-    waveformRenderer.setStore(null);
+    if (dashboardMode === 'live') {
+      waveformRenderer.reset();
+      waveformRenderer.setStore(null);
+    }
     waveformStore = null;
     ui.accState.textContent = 'WAVEFORM DISCONNECTED';
     window.setTimeout(connectWaveform, 1000);
@@ -388,6 +753,7 @@ function connectWaveform() {
 const restoredState = dashboardStateStore.restore();
 if (restoredState) render(restoredState);
 render(await api('/state'));
+await reviewController.loadModels();
 waveformRenderer.start();
 connectEvents();
 connectWaveform();

@@ -17,14 +17,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-camera = ["opencv-contrib-python>=4.11,<5"]
+camera = ["opencv-contrib-python>=4.11,<5", "imageio-ffmpeg>=0.6,<1"]
 models = ["mediapipe>=1.0,<2"]
+demo-training = ["torch>=2.7,<2.15"]
 dev = ["httpx>=0.28,<1", "pytest>=8,<9", "pytest-asyncio>=0.25,<1"]
 
 [project.scripts]
 emg-receiver = "emg_receiver.cli:main"
 
 [tool.setuptools.package-data]
+demo_model = ["architectures/*/parameters.json"]
 emg_receiver = [
   "web/static/*",
   "plugins/builtin/*/manifest.yaml",
@@ -32,3 +34,8 @@ emg_receiver = [
   "plugins/builtin/*/assets/*",
   "config/*.yaml",
 ]
+
+[tool.setuptools.packages.find]
+where = ["src", "."]
+include = ["emg_receiver*", "demo_model*"]
+namespaces = false

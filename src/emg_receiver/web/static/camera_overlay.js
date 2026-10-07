@@ -54,10 +54,13 @@ export function createCameraOverlay({
   canvas,
   devicePixelRatio = null,
 }) {
-  let bodyObservation = null;
-  let handObservation = null;
+  let mode = 'live';
+  let liveBodyObservation = null;
+  let liveHandObservation = null;
+  let recordedBodyObservation = null;
 
   function drawBody(context, width, height, ratio) {
+    const bodyObservation = mode === 'review' ? recordedBodyObservation : liveBodyObservation;
     if (!bodyObservation?.pose_detected || bodyObservation.landmarks_xyz?.length < 99) return;
     const points = pointsFromLandmarks(bodyObservation.landmarks_xyz, 33, width, height);
     drawConnections(context, points, BODY_CONNECTIONS, '#65a7ff', 3 * ratio);
@@ -65,6 +68,7 @@ export function createCameraOverlay({
   }
 
   function drawHands(context, width, height, ratio) {
+    const handObservation = mode === 'review' ? null : liveHandObservation;
     const hands = handObservation?.hands?.length
       ? handObservation.hands
       : (handObservation?.hand_detected ? [handObservation] : []);
@@ -108,21 +112,36 @@ export function createCameraOverlay({
   }
 
   return {
+    setMode(nextMode) {
+      mode = nextMode === 'review' ? 'review' : 'live';
+      redraw();
+    },
+    setRecordedPose(landmarks) {
+      const values = Array.isArray(landmarks)
+        ? landmarks.flatMap((landmark) => [landmark.x, landmark.y, landmark.z])
+        : [];
+      recordedBodyObservation = {
+        pose_detected: values.length >= 99,
+        landmarks_xyz: values,
+      };
+      redraw();
+    },
     clearBody() {
-      bodyObservation = null;
+      if (mode === 'review') recordedBodyObservation = null;
+      else liveBodyObservation = null;
       redraw();
     },
     clearHands() {
-      handObservation = null;
+      liveHandObservation = null;
       redraw();
     },
     onEvent(event) {
       if (event.type === 'plugin.result.mediapipe_body_state') {
-        bodyObservation = event.payload;
-        redraw();
+        liveBodyObservation = event.payload;
+        if (mode === 'live') redraw();
       } else if (event.type === 'plugin.result.mediapipe_gesture') {
-        handObservation = event.payload;
-        redraw();
+        liveHandObservation = event.payload;
+        if (mode === 'live') redraw();
       }
     },
   };

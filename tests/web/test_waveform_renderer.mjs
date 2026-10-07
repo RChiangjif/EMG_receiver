@@ -166,3 +166,62 @@ test('renderer positions every waveform sample from its source timestamp', () =>
 
   assert.deepEqual(points, [20, 80]);
 });
+
+test('renderer switches between live right-edge and centered review time ranges', () => {
+  const renderer = new WaveformRenderer({ store: { windowSeconds: 5 } });
+
+  assert.deepEqual(renderer.timeRange(10_000), { startMs: 5_000, endMs: 10_000 });
+  renderer.setReviewPlayhead(8_000);
+  assert.deepEqual(renderer.timeRange(99_000), { startMs: 5_500, endMs: 10_500 });
+  renderer.setLiveMode();
+  assert.deepEqual(renderer.timeRange(12_000), { startMs: 7_000, endMs: 12_000 });
+});
+
+test('recorded full-session ring uses sample rate rather than capacity for continuity', () => {
+  const ring = new TypedRing(25_000, Float32Array, Number.NaN);
+  ring.append(new Float32Array([0.1, 0.2]));
+  const timestamps = new TypedRing(25_000, BigInt64Array, 0n);
+  timestamps.append(new BigInt64Array([9_996_000_000n, 10_000_000_000n]));
+  let lines = 0;
+  const context = {
+    beginPath() {}, moveTo() {}, lineTo() { lines += 1; }, stroke() {},
+  };
+  const renderer = new WaveformRenderer({
+    store: { windowSeconds: 5, exgSampleRate: 250 },
+    devicePixelRatio: () => 1,
+  });
+  renderer._drawRing(context, {
+    left: 0, right: 100, top: 0, bottom: 100, centerY: 50, plotWidth: 100,
+  }, ring, timestamps, '#fff', 1, 10_000);
+
+  assert.equal(lines, 1);
+});
+
+test('recorded waveform only visits samples inside the centered five-second window', () => {
+  const count = 20_000;
+  const ring = new TypedRing(count, Float32Array, Number.NaN);
+  ring.append(new Float32Array(count).fill(0.1));
+  const timestamps = new TypedRing(count, BigInt64Array, 0n);
+  timestamps.append(BigInt64Array.from({ length: count }, (_, index) => BigInt(index) * 4_000_000n));
+  const originalAt = timestamps.at.bind(timestamps);
+  let reads = 0;
+  timestamps.at = (ordinal) => { reads += 1; return originalAt(ordinal); };
+  let points = 0;
+  const context = {
+    beginPath() {}, moveTo() { points += 1; }, lineTo() { points += 1; }, stroke() {},
+  };
+  const renderer = new WaveformRenderer({
+    store: {
+      recorded: true, windowSeconds: 5, exgSampleRate: 250,
+      exgTimestampRing: timestamps,
+    },
+    devicePixelRatio: () => 1,
+  });
+  renderer.setReviewPlayhead(20_000);
+  renderer._drawRing(context, {
+    left: 0, right: 100, top: 0, bottom: 100, centerY: 50, plotWidth: 100,
+  }, ring, timestamps, '#fff', 1, 20_000);
+
+  assert.equal(points, 1251);
+  assert.ok(reads < 3000, `expected only visible samples, read ${reads}`);
+});

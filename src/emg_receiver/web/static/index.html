@@ -4,10 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>EMG Receiver</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=20261007-3">
 </head>
 <body>
-  <header id="status-bar" class="status-bar">
+  <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard mode">
+    <button id="live-tab" type="button" role="tab" aria-selected="true" aria-controls="dashboard-content" tabindex="0">LIVE</button>
+    <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="dashboard-content" tabindex="-1">SESSION REVIEW</button>
+  </nav>
+  <header id="status-bar" class="status-bar" data-live-only>
     <div><span class="eyebrow">RECEIVER</span><strong>EMG / EXG CONTROL</strong></div>
     <dl class="telemetry">
       <div><dt>BLE</dt><dd id="ble-state">IDLE</dd></div>
@@ -21,7 +25,16 @@
     </div>
   </header>
 
-  <main>
+  <section id="review-controls" class="review-controls" aria-label="Session review controls" hidden>
+    <label>SESSION <select id="review-session"></select></label>
+    <button id="review-back" type="button">−5 S</button>
+    <button id="review-play" type="button" disabled>LOADING VIDEO…</button>
+    <button id="review-forward" type="button">+5 S</button>
+    <input id="review-progress" type="range" min="0" max="0" step="0.001" value="0" aria-label="Recording position">
+    <output id="review-time">00:00 / 00:00</output>
+  </section>
+
+  <main id="dashboard-content">
     <section class="panel waveform-panel">
       <div class="panel-title">
         <div><span class="index">01</span><h1>EXG WAVEFORM</h1></div>
@@ -44,19 +57,20 @@
           <label><input id="channel-toggle-4" type="checkbox" data-channel-index="3"> CH4</label>
           <canvas id="waveform-4" class="waveform-canvas" data-waveform-channel="CH4" width="800" height="150" aria-label="CH4 waveform"></canvas>
         </article>
-        <article class="channel-chart acc-chart">
+        <article class="channel-chart acc-chart" data-live-only>
           <label>ACC <span id="acc-state">WAITING FOR DATA</span></label>
           <canvas id="acc-waveform" class="waveform-canvas" width="800" height="150" aria-label="ACC X Y Z waveform"></canvas>
         </article>
       </div>
-      <div id="plugin-visualizations" class="plugin-visualizations"></div>
+      <div id="plugin-visualizations" class="plugin-visualizations" data-live-only></div>
+      <div id="review-timelines" class="plugin-visualizations"></div>
       <div id="warmup" class="notice">WAITING FOR STREAM</div>
     </section>
 
     <aside>
       <section class="panel">
         <div class="panel-title"><div><span class="index">02</span><h2>MODULES</h2></div></div>
-        <form id="waveform-filter-form" class="module-options">
+        <form id="waveform-filter-form" class="module-options" data-live-only>
           <div class="module-options-heading">
             <strong>DISPLAY BANDPASS</strong>
             <small id="waveform-filter-status">0.5–40 Hz · DISPLAY ONLY</small>
@@ -74,7 +88,16 @@
           </div>
           <small>RAW RECORDING AND MODEL INPUT ARE UNAFFECTED</small>
         </form>
-        <div id="plugins" class="plugin-list"></div>
+        <div id="plugins" class="plugin-list" data-live-only></div>
+        <div id="camera-label-module" class="plugin" data-review-only>
+          <div><strong>CAMERA LABEL</strong><br><small>135° SITTING / STANDING · RISING [t−100 ms, t)</small></div>
+          <button id="camera-label-toggle" type="button">DISABLE</button>
+        </div>
+        <div id="review-camera-module" class="plugin" data-review-only>
+          <div><strong>REVIEW CAMERA</strong><br><small>SKELETON REMAINS VISIBLE</small></div>
+          <button id="review-camera-toggle" type="button" aria-pressed="false">SHOW VIDEO</button>
+        </div>
+        <div id="review-models" class="plugin-list"></div>
       </section>
 
       <section id="camera-panel" class="panel camera-panel">
@@ -85,11 +108,12 @@
         <div class="camera-frame">
           <div id="camera-placeholder" class="camera-placeholder">—</div>
           <img id="camera-preview" alt="Camera preview" hidden>
+          <video id="review-video" muted playsinline hidden></video>
           <canvas id="camera-overlay" aria-label="MediaPipe landmark overlay"></canvas>
         </div>
       </section>
     </aside>
   </main>
-  <script type="module" src="/static/app.js?v=20261007-7"></script>
+  <script type="module" src="/static/app.js?v=20261007-12"></script>
 </body>
 </html>

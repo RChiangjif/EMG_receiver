@@ -2,6 +2,7 @@ import unittest
 import warnings
 from html.parser import HTMLParser
 from pathlib import Path
+import re
 
 import yaml
 
@@ -32,6 +33,53 @@ class IdCollector(HTMLParser):
 
 
 class StaticUiTests(unittest.TestCase):
+    def test_review_camera_has_skeleton_only_default_and_video_visibility_module(self):
+        root = Path(__file__).resolve().parents[2]
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(encoding="utf-8")
+        css = (root / "src/emg_receiver/web/static/style.css").read_text(encoding="utf-8")
+
+        self.assertIn('id="review-video"', html)
+        self.assertIn('id="camera-overlay"', html)
+        self.assertIn('id="review-camera-module"', html)
+        self.assertIn('id="review-camera-toggle"', html)
+        self.assertRegex(css, r"body\.review-mode\s+#review-video\s*\{[^}]*opacity:\s*0\s*;")
+        self.assertRegex(css, r"body\.review-mode\.review-camera-video-visible\s+#review-video\s*\{[^}]*opacity:\s*1\s*;")
+        self.assertRegex(css, r"#camera-overlay\s*\{[^}]*position:\s*absolute\s*;")
+
+    def test_live_and_review_tabs_share_dashboard_without_navigation(self):
+        root = Path(__file__).resolve().parents[2]
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(encoding="utf-8")
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(encoding="utf-8")
+
+        parser = IdCollector()
+        parser.feed(html)
+        self.assertTrue({
+            "live-tab", "review-tab", "review-controls", "review-session",
+            "review-play", "review-back", "review-forward", "review-progress",
+            "review-video", "review-models", "review-timelines",
+            "camera-label-module", "camera-label-toggle",
+        } <= parser.ids)
+        self.assertEqual(parser.attributes["live-tab"]["aria-selected"], "true")
+        self.assertEqual(parser.attributes["review-tab"]["aria-selected"], "false")
+        self.assertIn("disabled", parser.attributes["review-play"])
+        self.assertIn("new ReviewController", javascript)
+        self.assertIn("await reviewController.loadModels()", javascript)
+        self.assertIn("event.key === 'ArrowRight'", javascript)
+        self.assertIn("event.key === 'ArrowLeft'", javascript)
+        self.assertNotIn("location.href", javascript)
+
+    def test_review_reuses_four_waveforms_and_one_camera_overlay_without_acc(self):
+        root = Path(__file__).resolve().parents[2]
+        html = (root / "src/emg_receiver/web/static/index.html").read_text(encoding="utf-8")
+        javascript = (root / "src/emg_receiver/web/static/app.js").read_text(encoding="utf-8")
+
+        self.assertEqual(html.count('id="camera-overlay"'), 1)
+        self.assertEqual(html.count('data-waveform-channel='), 4)
+        self.assertIn('class="channel-chart acc-chart" data-live-only', html)
+        self.assertIn("cameraOverlay.setRecordedPose", javascript)
+        self.assertIn("135° BODY STATE", javascript)
+        self.assertIn("modelTimelineGeometry", javascript)
+
     def test_initial_camera_markup_does_not_claim_a_reconnection(self):
         html = (
             Path(__file__).resolve().parents[2]
@@ -50,13 +98,13 @@ class StaticUiTests(unittest.TestCase):
         )
 
         self.assertIn("from '/static/waveform_stream.js?v=20261006-5'", javascript)
-        self.assertIn("from '/static/waveform_renderer.js?v=20261006-5'", javascript)
+        self.assertIn("from '/static/waveform_renderer.js?v=20261007-6'", javascript)
         self.assertIn("/api/v1/waveform", javascript)
         self.assertIn('binaryType = \'arraybuffer\'', javascript)
         self.assertIn("new WaveformStreamStore", javascript)
         self.assertIn("decodeWaveformFrame", javascript)
         self.assertNotIn("waveform.snapshot", javascript)
-        self.assertIn('src="/static/app.js?v=20261007-7"', html)
+        self.assertIn('src="/static/app.js?v=20261007-12"', html)
 
     def test_background_poll_does_not_fetch_or_redraw_waveform_state(self):
         source = (
@@ -193,7 +241,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("ui.ble.textContent = 'RECONNECTING'", javascript)
         self.assertIn("ui.ble.textContent = 'RECONNECT FAILED'", javascript)
         self.assertIn("event.type === 'receiver.status'", javascript)
-        self.assertIn('src="/static/app.js?v=20261007-7"', html)
+        self.assertIn('src="/static/app.js?v=20261007-12"', html)
 
     def test_waveform_draws_all_channels_in_five_second_window_with_marker_styles(self):
         root = Path(__file__).resolve().parents[2]
@@ -278,7 +326,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('id="waveform-filter-high"', html)
         self.assertIn("waveform_filter: { low_hz: lowHz, high_hz: highHz }", javascript)
         self.assertIn("RAW RECORDING AND MODEL INPUT ARE UNAFFECTED", html)
-        self.assertIn('src="/static/app.js?v=20261007-7"', html)
+        self.assertIn('src="/static/app.js?v=20261007-12"', html)
 
     def test_camera_overlay_draws_multiple_hands_and_reports_both_fps_values(self):
         from pathlib import Path
@@ -332,7 +380,7 @@ class StaticUiTests(unittest.TestCase):
         )
         self.assertIn("cameraOverlay.onEvent(event);", javascript)
         self.assertIn('aria-label="MediaPipe landmark overlay"', html)
-        self.assertIn('src="/static/app.js?v=20261007-7"', html)
+        self.assertIn('src="/static/app.js?v=20261007-12"', html)
 
     def test_plugin_visualization_host_is_below_waveforms_and_wired_to_events(self):
         from pathlib import Path

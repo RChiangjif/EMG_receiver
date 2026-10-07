@@ -1,0 +1,18 @@
+{
+  "dataset_sha256": "c0e7225ad236d96c9f2cb9d23553f5808a835eec7f2788cf78a6f91ce5380657",
+  "evaluation": "four session holdout folds; threshold chosen from each fold's training sessions",
+  "window_samples": 250,
+  "epochs": 20,
+  "seed": 7,
+  "batch_size": 64,
+  "torch_num_threads": 4,
+  "selected": {"learning_rate": 0.002, "weight_decay": 0.0001},
+  "selected_run_id": "20261007T054705872720Z-w1000ms-e0020-s7-c0e7225a",
+  "trials": [
+    {"learning_rate": 0.001, "weight_decay": 0.0001, "event_f1": 0.16296296296296298, "true_positive": 11, "false_positive": 48, "false_negative": 65, "walking_false_triggers_per_minute": 8.340872998455414},
+    {"learning_rate": 0.0005, "weight_decay": 0.0001, "event_f1": 0.15037593984962408, "true_positive": 10, "false_positive": 47, "false_negative": 66, "walking_false_triggers_per_minute": 9.532426283949045},
+    {"learning_rate": 0.002, "weight_decay": 0.0001, "event_f1": 0.24793388429752067, "true_positive": 15, "false_positive": 30, "false_negative": 61, "walking_false_triggers_per_minute": 5.163397570472399},
+    {"learning_rate": 0.001, "weight_decay": 0.001, "event_f1": 0.17054263565891475, "true_positive": 11, "false_positive": 42, "false_negative": 65, "walking_false_triggers_per_minute": 8.340872998455414},
+    {"learning_rate": 0.003, "weight_decay": 0.0001, "event_f1": 0.23809523809523808, "true_positive": 15, "false_positive": 35, "false_negative": 61, "walking_false_triggers_per_minute": 10.326795140944798}
+  ]
+}

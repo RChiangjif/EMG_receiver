@@ -162,3 +162,38 @@ test('camera overlay follows device pixel ratio changes between redraws', () => 
     else globalThis.devicePixelRatio = previousRatio;
   }
 });
+
+test('camera overlay redraws saved pose landmark objects in review mode', () => {
+  const context = new FakeContext();
+  const canvas = {
+    clientWidth: 400, clientHeight: 300, width: 0, height: 0,
+    getContext: () => context,
+  };
+  const overlay = overlayModule.createCameraOverlay({ canvas, devicePixelRatio: 1 });
+  overlay.setMode('review');
+  overlay.setRecordedPose(Array.from({ length: 33 }, (_unused, index) => ({
+    x: index / 100, y: index / 200, z: 0,
+  })));
+
+  assert.equal(context.arcs.length, 33);
+  assert.ok(context.paths.some((path) => path.color === '#65a7ff'));
+});
+
+test('review overlay ignores live events until live mode is restored', () => {
+  const context = new FakeContext();
+  const canvas = {
+    clientWidth: 400, clientHeight: 300, width: 0, height: 0,
+    getContext: () => context,
+  };
+  const overlay = overlayModule.createCameraOverlay({ canvas, devicePixelRatio: 1 });
+  overlay.setMode('review');
+  overlay.setRecordedPose(Array.from({ length: 33 }, () => ({ x: 0.1, y: 0.2, z: 0 })));
+  overlay.onEvent({
+    type: 'plugin.result.mediapipe_body_state',
+    payload: { pose_detected: true, landmarks_xyz: landmarkValues(33, 0.5) },
+  });
+  assert.ok(context.arcs.every((point) => point.x === 40));
+
+  overlay.setMode('live');
+  assert.ok(context.arcs.some((point) => point.x !== 40));
+});
