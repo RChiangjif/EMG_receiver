@@ -23,7 +23,9 @@ def detect_platform(
     release = release or platform.release()
     machine = machine or platform.machine()
     if system == "Darwin":
-        return PlatformProfile("macos", 0, False, machine.lower() in {"arm64", "aarch64"})
+        return PlatformProfile(
+            "macos", "mac_builtin", False, machine.lower() in {"arm64", "aarch64"}
+        )
     if system == "Linux" and "microsoft" in release.casefold():
         return PlatformProfile("wsl2", "/dev/video0", True, False)
     if system == "Windows":

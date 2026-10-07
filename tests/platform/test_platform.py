@@ -15,11 +15,11 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(profile.camera_source, "/dev/video0")
         self.assertTrue(profile.requires_usbip)
 
-    def test_apple_silicon_macos_uses_camera_zero_without_usbip(self):
+    def test_apple_silicon_macos_uses_builtin_camera_without_usbip(self):
         profile = detect_platform(system="Darwin", release="25.0", machine="arm64")
 
         self.assertEqual(profile.kind, "macos")
-        self.assertEqual(profile.camera_source, 0)
+        self.assertEqual(profile.camera_source, "mac_builtin")
         self.assertFalse(profile.requires_usbip)
         self.assertTrue(profile.apple_silicon)
 

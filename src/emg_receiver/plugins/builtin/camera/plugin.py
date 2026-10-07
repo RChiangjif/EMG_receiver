@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import platform
 import time
 from typing import Any, Callable
 
@@ -16,8 +17,60 @@ import numpy as np
 from emg_receiver.plugins.base import PluginContext
 
 
-def open_camera_capture(source, capture_factory, *, v4l2_backend):
-    capture = capture_factory(source, v4l2_backend)
+MAC_BUILTIN_CAMERA_SOURCE = "mac_builtin"
+
+
+def macos_camera_names() -> tuple[str, ...]:
+    """Return AVFoundation video devices in the order used by OpenCV."""
+    try:
+        import objc
+
+        objc.loadBundle(
+            "AVFoundation",
+            globals(),
+            bundle_path="/System/Library/Frameworks/AVFoundation.framework",
+        )
+        capture_device = objc.lookUpClass("AVCaptureDevice")
+        return tuple(
+            str(device.localizedName())
+            for device in capture_device.devicesWithMediaType_("vide")
+        )
+    except Exception as error:
+        raise RuntimeError(
+            "cannot enumerate macOS cameras; refusing to select an arbitrary device"
+        ) from error
+
+
+def resolve_camera_source(
+    source,
+    *,
+    system: str | None = None,
+    macos_devices: tuple[str, ...] | None = None,
+):
+    if isinstance(source, str) and source.isdigit():
+        return int(source)
+    if source != MAC_BUILTIN_CAMERA_SOURCE:
+        return source
+    if (system or platform.system()) != "Darwin":
+        raise RuntimeError("mac_builtin camera source is only available on macOS")
+    names = macos_devices if macos_devices is not None else macos_camera_names()
+    excluded = ("iphone", "ipad", "continuity", "接續互通", "連續互通")
+    built_in = ("facetime", "built-in", "builtin", "內建", "内置")
+    for index, name in enumerate(names):
+        normalized = name.casefold()
+        if not any(token in normalized for token in excluded) and any(
+            token in normalized for token in built_in
+        ):
+            return index
+    listed = ", ".join(names) if names else "none"
+    raise RuntimeError(
+        f"Mac built-in camera not found (available: {listed}); "
+        "refusing to use iPhone or another camera"
+    )
+
+
+def open_camera_capture(source, capture_factory, *, preferred_backend):
+    capture = capture_factory(source, preferred_backend)
     if capture.isOpened():
         return capture
     capture.release()
@@ -78,14 +131,18 @@ class CameraPlugin:
             self._jpeg_encoder = self._default_jpeg_encoder
         if self._video_writer_factory is None:
             self._video_writer_factory = self._default_video_writer
-        source = context.settings.get("source", 0)
+        configured_source = context.settings.get("source", 0)
         self._mirror = bool(context.settings.get("mirror", False))
-        if isinstance(source, str) and source.isdigit():
-            source = int(source)
+        source = resolve_camera_source(configured_source)
+        preferred_backend = (
+            cv2.CAP_AVFOUNDATION
+            if platform.system() == "Darwin"
+            else cv2.CAP_V4L2
+        )
         self._capture = open_camera_capture(
             source,
             self._capture_factory,
-            v4l2_backend=cv2.CAP_V4L2,
+            preferred_backend=preferred_backend,
         )
         if not self._capture.isOpened():
             self._capture.release()
@@ -97,7 +154,8 @@ class CameraPlugin:
             self._capture = None
             raise ValueError("camera fourcc must contain exactly four characters")
         self._requested = {
-            "source": source,
+            "source": configured_source,
+            "resolved_source": source,
             "codec": fourcc,
             "width": int(context.settings.get("width", 640)),
             "height": int(context.settings.get("height", 480)),

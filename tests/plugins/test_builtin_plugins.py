@@ -14,7 +14,11 @@ import numpy as np
 
 from emg_receiver.core.models import ExgBatch, IndexedExgBatch
 from emg_receiver.plugins.base import PluginContext
-from emg_receiver.plugins.builtin.camera.plugin import CameraFrame, CameraPlugin
+from emg_receiver.plugins.builtin.camera.plugin import (
+    CameraFrame,
+    CameraPlugin,
+    resolve_camera_source,
+)
 from emg_receiver.plugins.builtin.emg_hand_state.plugin import EmgHandStatePlugin
 from emg_receiver.plugins.builtin.mediapipe_body_state.plugin import (
     BodyStateObservation,
@@ -575,10 +579,31 @@ class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
             calls.append(args)
             return closed if len(args) == 2 else opened
 
-        capture = open_camera_capture("/dev/video0", factory, v4l2_backend=200)
+        capture = open_camera_capture("/dev/video0", factory, preferred_backend=200)
 
         self.assertIs(capture, opened)
         self.assertEqual(calls, [("/dev/video0", 200), ("/dev/video0",)])
+
+    def test_macos_builtin_camera_skips_iphone_continuity_camera(self):
+        source = resolve_camera_source(
+            "mac_builtin",
+            system="Darwin",
+            macos_devices=("Ray's iPhone Camera", "FaceTime HD相機"),
+        )
+
+        self.assertEqual(source, 1)
+
+    def test_macos_builtin_camera_fails_closed_when_only_iphone_is_available(self):
+        with self.assertRaisesRegex(RuntimeError, "refusing to use iPhone"):
+            resolve_camera_source(
+                "mac_builtin",
+                system="Darwin",
+                macos_devices=("Ray's iPhone Camera",),
+            )
+
+    def test_macos_builtin_camera_source_is_rejected_on_other_platforms(self):
+        with self.assertRaisesRegex(RuntimeError, "only available on macOS"):
+            resolve_camera_source("mac_builtin", system="Linux")
 
     async def test_mediapipe_consumes_camera_and_records_timestamped_result(self):
         bus = EventBus()

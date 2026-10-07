@@ -18,7 +18,7 @@ MediaPipe 及 OpenCV 只在對應外掛啟用時 import。Apple Silicon 請使�
 不要透過 Rosetta 建立虛擬環境。
 
 `emg_receiver.yaml` 是每台電腦各自保存的 runtime 設定，不納入 Git。檔案不存在時，
-程式會依平台選擇相機來源（macOS 使用 `0`，WSL2 使用 `/dev/video0`），並將 sessions
+程式會依平台選擇相機來源（macOS 只接受 FaceTime／內建相機，WSL2 使用 `/dev/video0`），並將 sessions
 放在 repo 的 `sessions/`。需要預先自訂時，可複製 `emg_receiver.example.yaml` 為
 `emg_receiver.yaml`；範例刻意不指定相機來源與絕對路徑。
 

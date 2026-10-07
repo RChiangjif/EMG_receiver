@@ -1,6 +1,6 @@
 # Copy this file to emg_receiver.yaml only when local overrides are needed.
-# Camera source is intentionally omitted so the application selects 0 on
-# macOS and /dev/video0 on WSL2. Sessions default to the repository's
+# Camera source is intentionally omitted so the application selects only the
+# Mac built-in camera on macOS, and /dev/video0 on WSL2. Sessions default to the repository's
 # sessions/ directory and can be overridden with --sessions-dir.
 device_name: EXG_34DA4082
 channels:
