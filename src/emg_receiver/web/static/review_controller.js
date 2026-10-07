@@ -49,6 +49,7 @@ export class ReviewController {
     video,
     onModeChange = () => {},
     onSession = () => {},
+    onSessionLoading = () => {},
     onSessions = () => {},
     onModels = () => {},
     onPlayhead = () => {},
@@ -60,6 +61,7 @@ export class ReviewController {
     this.video = video;
     this.onModeChange = onModeChange;
     this.onSession = onSession;
+    this.onSessionLoading = onSessionLoading;
     this.onSessions = onSessions;
     this.onModels = onModels;
     this.onPlayhead = onPlayhead;
@@ -73,6 +75,7 @@ export class ReviewController {
     this.sessionKey = null;
     this.playheadNs = null;
     this.enabledModels = new Set();
+    this.pendingModels = new Map();
     this.replayCache = new Map();
     this.liveSeries = new Map();
     this.initialized = false;
@@ -126,21 +129,25 @@ export class ReviewController {
 
   async selectSession(sessionKey, autoplay = false) {
     const version = ++this.selectionVersion;
+    this.stopPlaybackSync();
+    this.video?.pause();
+    this.sessionKey = sessionKey;
+    this.session = null;
+    this.playheadNs = null;
+    if (this.video) {
+      this.video.muted = true;
+      this.video.src = this.videoUrl(sessionKey);
+      this.video.currentTime = 0;
+    }
+    this.onSessionLoading(sessionKey);
     const loaded = await this.api(`/review/sessions/${encodeURIComponent(sessionKey)}`);
     if (version !== this.selectionVersion) return null;
-    this.sessionKey = sessionKey;
     this.session = loaded;
     const frames = this.session.camera_frames || [];
     this.playheadNs = frames.length
       ? Number(frames[0].timestamp_ns)
       : Number(this.session.started_epoch_ns || 0);
-    if (this.video) {
-      this.stopPlaybackSync();
-      this.video.pause();
-      this.video.muted = true;
-      this.video.src = this.videoUrl(sessionKey);
-      this.video.currentTime = 0;
-    }
+    if (this.video?.readyState >= 1) this.videoMetadataReady();
     this.onSession(this.session);
     this.onPlayhead(this.playheadNs, this.session);
     if (autoplay && this.mode === 'review' && !this.autoplayed && this.video) {
@@ -151,6 +158,8 @@ export class ReviewController {
     for (const modelId of this.enabledModels) {
       if (version !== this.selectionVersion) return null;
       await this._loadReplay(modelId);
+      if (version !== this.selectionVersion) return null;
+      this.onPlayhead(this.playheadNs, this.session);
     }
     return this.session;
   }
@@ -248,18 +257,28 @@ export class ReviewController {
   }
 
   async setModelEnabled(modelId, enabled) {
-    await this.api(`/review/models/${encodeURIComponent(modelId)}/state`, {
-      method: 'PUT', body: JSON.stringify({ enabled }),
-    });
-    if (enabled) {
-      this.enabledModels.add(modelId);
-      // Reflect the enabled state before a full-session replay finishes.
-      this.onModels(this.models);
-      if (this.mode === 'review' && this.sessionKey) await this._loadReplay(modelId);
-    } else {
-      this.enabledModels.delete(modelId);
-    }
+    if (this.pendingModels.has(modelId)) return this.pendingModels.get(modelId).promise;
+    const promise = (async () => {
+      try {
+        await this.api(`/review/models/${encodeURIComponent(modelId)}/state`, {
+          method: 'PUT', body: JSON.stringify({ enabled }),
+        });
+        if (enabled) {
+          this.enabledModels.add(modelId);
+          // Reflect the enabled state before a full-session replay finishes.
+          this.onModels(this.models);
+          if (this.mode === 'review' && this.sessionKey) await this._loadReplay(modelId);
+        } else {
+          this.enabledModels.delete(modelId);
+        }
+      } finally {
+        this.pendingModels.delete(modelId);
+        this.onModels(this.models);
+      }
+    })();
+    this.pendingModels.set(modelId, { enabled, promise });
     this.onModels(this.models);
+    return promise;
   }
 
   replayFor(modelId) {

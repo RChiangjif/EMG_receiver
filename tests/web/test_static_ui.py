@@ -104,7 +104,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("new WaveformStreamStore", javascript)
         self.assertIn("decodeWaveformFrame", javascript)
         self.assertNotIn("waveform.snapshot", javascript)
-        self.assertIn('src="/static/app.js?v=20261007-16"', html)
+        self.assertIn('src="/static/app.js?v=20261007-17"', html)
 
     def test_background_poll_does_not_fetch_or_redraw_waveform_state(self):
         source = (
@@ -241,7 +241,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("ui.ble.textContent = 'RECONNECTING'", javascript)
         self.assertIn("ui.ble.textContent = 'RECONNECT FAILED'", javascript)
         self.assertIn("event.type === 'receiver.status'", javascript)
-        self.assertIn('src="/static/app.js?v=20261007-16"', html)
+        self.assertIn('src="/static/app.js?v=20261007-17"', html)
 
     def test_waveform_draws_all_channels_in_five_second_window_with_marker_styles(self):
         root = Path(__file__).resolve().parents[2]
@@ -326,7 +326,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('id="waveform-filter-high"', html)
         self.assertIn("waveform_filter: { low_hz: lowHz, high_hz: highHz }", javascript)
         self.assertIn("RAW RECORDING AND MODEL INPUT ARE UNAFFECTED", html)
-        self.assertIn('src="/static/app.js?v=20261007-16"', html)
+        self.assertIn('src="/static/app.js?v=20261007-17"', html)
 
     def test_camera_overlay_draws_multiple_hands_and_reports_both_fps_values(self):
         from pathlib import Path
@@ -383,7 +383,7 @@ class StaticUiTests(unittest.TestCase):
         )
         self.assertIn("cameraOverlay.onEvent(event);", javascript)
         self.assertIn('aria-label="MediaPipe landmark overlay"', html)
-        self.assertIn('src="/static/app.js?v=20261007-16"', html)
+        self.assertIn('src="/static/app.js?v=20261007-17"', html)
 
     def test_plugin_visualization_host_is_below_waveforms_and_wired_to_events(self):
         from pathlib import Path

@@ -141,10 +141,10 @@ test('model enable state renders before its full-session replay completes', asyn
   const enabling = controller.setModelEnabled('run-a--logistic', true);
   await requested;
 
-  assert.deepEqual(renders, [['run-a--logistic']]);
+  assert.deepEqual(renders, [[], ['run-a--logistic']]);
   finishReplay({ timestamps_ns: [], rising_probabilities: [] });
   await enabling;
-  assert.deepEqual(renders, [['run-a--logistic'], ['run-a--logistic']]);
+  assert.deepEqual(renders, [[], ['run-a--logistic'], ['run-a--logistic']]);
 });
 
 test('queued video events after returning live cannot update review playhead', async () => {
@@ -204,6 +204,82 @@ test('stale session response cannot replace a newer selection', async () => {
   assert.equal(controller.sessionKey, 'b');
   assert.equal(controller.session.session_key, 'b');
   assert.ok(video.src.includes('/b/video'));
+});
+
+test('switching sessions stops the old recording and selects the new video before its data finishes loading', async () => {
+  let finishNewSession;
+  const video = fakeVideo();
+  const loading = [];
+  const controller = new ReviewController({
+    api: (path) => path.endsWith('/new')
+      ? new Promise((resolve) => { finishNewSession = resolve; })
+      : Promise.resolve(session),
+    video,
+    onSessionLoading: (key) => loading.push(key),
+  });
+  controller.mode = 'review';
+  await controller.selectSession('old');
+  await video.play();
+
+  const switching = controller.selectSession('new');
+  assert.equal(video.paused, true);
+  assert.equal(controller.session, null);
+  assert.equal(controller.sessionKey, 'new');
+  assert.ok(video.src.includes('/new/video'));
+  assert.deepEqual(loading, ['old', 'new']);
+
+  finishNewSession({ ...session, session_key: 'new' });
+  await switching;
+  assert.equal(controller.session.session_key, 'new');
+});
+
+test('a paused session redraws its model timeline when the selected file replay finishes', async () => {
+  let finishReplay;
+  const replayResponse = new Promise((resolve) => { finishReplay = resolve; });
+  const draws = [];
+  const controller = new ReviewController({
+    api: async (path) => {
+      if (path.includes('/models/')) return replayResponse;
+      return { ...session, session_key: 'new' };
+    },
+    video: fakeVideo(),
+    onPlayhead: (_playhead, selected) => {
+      draws.push([selected.session_key, controller.replayFor('model-a')?.session_key]);
+    },
+  });
+  controller.enabledModels.add('model-a');
+
+  const switching = controller.selectSession('new');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(draws, [['new', undefined]]);
+  finishReplay({ session_key: 'new' });
+  await switching;
+  assert.deepEqual(draws, [['new', undefined], ['new', 'new']]);
+});
+
+test('a model transition remains pending across rerenders and ignores repeated toggles', async () => {
+  let finishState;
+  const stateResponse = new Promise((resolve) => { finishState = resolve; });
+  const calls = [];
+  const pendingSnapshots = [];
+  const controller = new ReviewController({
+    api: (path, options) => {
+      calls.push([path, options?.method]);
+      return stateResponse;
+    },
+    video: fakeVideo(),
+    onModels: () => pendingSnapshots.push(controller.pendingModels.get('model-a')?.enabled),
+  });
+
+  const first = controller.setModelEnabled('model-a', true);
+  const repeated = controller.setModelEnabled('model-a', true);
+  assert.deepEqual(pendingSnapshots, [true]);
+  assert.equal(calls.length, 1);
+  finishState({ enabled: true });
+  await Promise.all([first, repeated]);
+  assert.equal(controller.enabledModels.has('model-a'), true);
+  assert.equal(controller.pendingModels.has('model-a'), false);
+  assert.deepEqual(pendingSnapshots, [true, true, undefined]);
 });
 
 test('model catalog loads for Live without selecting or playing a session', async () => {

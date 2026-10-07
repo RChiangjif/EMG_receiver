@@ -13,7 +13,7 @@ import {
   ReviewController,
   createReviewWaveformStore,
   modelModuleDetail,
-} from '/static/review_controller.js?v=20261007-7';
+} from '/static/review_controller.js?v=20261007-8';
 import {
   categoricalTimelineGeometry,
   modelTimelineGeometry,
@@ -446,16 +446,41 @@ function renderReviewModels(models) {
     text.append(name, document.createElement('br'), detail);
     const button = document.createElement('button');
     const enabled = reviewController.enabledModels.has(model.model_id);
-    button.textContent = enabled ? 'DISABLE' : 'ENABLE';
+    const pending = reviewController.pendingModels.get(model.model_id);
+    button.textContent = pending
+      ? (pending.enabled ? 'LOADING…' : 'STOPPING…')
+      : (enabled ? 'DISABLE' : 'ENABLE');
+    button.disabled = Boolean(pending);
     button.addEventListener('click', async () => {
-      button.disabled = true;
-      await reviewController.setModelEnabled(model.model_id, !enabled);
-      renderReviewModels(models);
+      try {
+        await reviewController.setModelEnabled(model.model_id, !enabled);
+      } catch (error) {
+        console.error(`MODEL ${model.model_id}:`, error);
+      }
     });
     row.append(text, button);
     return row;
   }));
   rebuildReviewTimelines();
+}
+
+function renderReviewSessionLoading(sessionKey) {
+  if (dashboardMode !== 'review') return;
+  ui.reviewSession.value = sessionKey;
+  ui.reviewPlay.disabled = true;
+  ui.reviewPlay.textContent = 'LOADING VIDEO…';
+  ui.reviewProgress.value = '0';
+  ui.reviewProgress.max = '0';
+  ui.reviewTime.textContent = '00:00 / 00:00';
+  ui.samples.textContent = 'LOADING SESSION…';
+  ui.warmup.textContent = 'LOADING RECORDED DATA…';
+  ui.cameraState.textContent = 'LOADING RECORDING…';
+  ui.cameraPlaceholder.hidden = false;
+  cameraOverlay.setRecordedPose([]);
+  waveformRenderer.setStore(null);
+  waveformRenderer.reset();
+  reviewTimelineDraws = [];
+  ui.reviewTimelines.replaceChildren();
 }
 
 function renderReviewSession(session) {
@@ -464,6 +489,8 @@ function renderReviewSession(session) {
   ui.reviewPlay.textContent = ui.reviewPlay.disabled
     ? 'LOADING VIDEO…' : (ui.reviewVideo.paused ? 'PLAY' : 'PAUSE');
   ui.reviewSession.value = session.session_key;
+  ui.cameraPlaceholder.hidden = true;
+  ui.cameraState.textContent = 'RECORDED · TIMESTAMP ALIGNED';
   const frames = session.camera_frames || [];
   const duration = frames.length > 1
     ? (Number(frames.at(-1).timestamp_ns) - Number(frames[0].timestamp_ns)) / 1_000_000_000
@@ -552,6 +579,7 @@ const reviewController = new ReviewController({
   video: ui.reviewVideo,
   onModeChange: switchDashboardMode,
   onSession: renderReviewSession,
+  onSessionLoading: renderReviewSessionLoading,
   onSessions: renderReviewSessions,
   onModels: renderReviewModels,
   onPlayhead: renderReviewPlayhead,
@@ -656,8 +684,10 @@ ui.reviewProgress.addEventListener('input', () => {
 });
 ui.reviewVideo.addEventListener('loadedmetadata', () => {
   reviewController.videoMetadataReady();
-  ui.reviewPlay.disabled = false;
-  ui.reviewPlay.textContent = ui.reviewVideo.paused ? 'PLAY' : 'PAUSE';
+  if (reviewController.session) {
+    ui.reviewPlay.disabled = false;
+    ui.reviewPlay.textContent = ui.reviewVideo.paused ? 'PLAY' : 'PAUSE';
+  }
 });
 ui.reviewVideo.addEventListener('error', () => {
   ui.reviewPlay.disabled = true;
@@ -670,7 +700,7 @@ ui.reviewVideo.addEventListener('play', () => {
   reviewController.startPlaybackSync();
 });
 ui.reviewVideo.addEventListener('pause', () => {
-  ui.reviewPlay.textContent = 'PLAY';
+  ui.reviewPlay.textContent = reviewController.session ? 'PLAY' : 'LOADING VIDEO…';
   reviewController.stopPlaybackSync();
 });
 ui.reviewVideo.addEventListener('ended', () => reviewController.stopPlaybackSync());
