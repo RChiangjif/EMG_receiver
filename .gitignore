@@ -5,20 +5,10 @@ __pycache__/
 .vscode/
 
 # Local agent/editor metadata
-.agents/
 .codex/
 .worktrees/
-AGENTS.md
-emg_receiver.yaml
 
 # Local reference source and real training captures
 # Large local firmware archive retained only for protocol/device reference
 reference/firmware/
 training_data/
-
-# Other local captures stay out of Git; demo sessions/ are versioned for Review
-data/
-session*.csv
-session*_recordingTime.txt
-legacy_sessions_backup_*.tar.gz
-legacy_source_backup_*.tar.gz
