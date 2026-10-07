@@ -21,7 +21,7 @@ class Subscription:
         self,
         bus: "EventBus",
         stream: str,
-        capacity: int,
+        capacity: int | None,
         loss_policy: LossPolicy,
         excluded_streams: Collection[str] = (),
     ) -> None:
@@ -29,7 +29,9 @@ class Subscription:
         self.stream = stream
         self.loss_policy = loss_policy
         self.excluded_streams = frozenset(excluded_streams)
-        self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=capacity)
+        self._queue: asyncio.Queue[Any] = asyncio.Queue(
+            maxsize=0 if capacity is None else capacity
+        )
         try:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -82,13 +84,13 @@ class EventBus:
     def subscribe(
         self,
         stream: str,
-        capacity: int = 1,
+        capacity: int | None = 1,
         loss_policy: LossPolicy = LossPolicy.DROP_OLDEST,
         excluded_streams: Collection[str] = (),
     ) -> Subscription:
         if not stream.strip():
             raise ValueError("stream name is required")
-        if capacity <= 0:
+        if capacity is not None and capacity <= 0:
             raise ValueError("capacity must be positive")
         if stream != "*" and excluded_streams:
             raise ValueError("excluded streams are supported only for wildcard subscriptions")

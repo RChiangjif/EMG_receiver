@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -68,9 +68,15 @@ class RuntimeServices:
 class BrowserEventMux:
     """Fan public streams into one socket without sharing their drop queues."""
 
-    def __init__(self, bus: Any, streams) -> None:
+    def __init__(
+        self,
+        bus: Any,
+        streams,
+        capacities: Mapping[str, int | None] | None = None,
+    ) -> None:
+        capacities = capacities or {}
         self._subscriptions = {
-            stream: bus.subscribe(stream, capacity=1)
+            stream: bus.subscribe(stream, capacity=capacities.get(stream, 1))
             for stream in dict.fromkeys(streams)
         }
         self._tasks: dict[asyncio.Task, str] = {}
@@ -507,6 +513,9 @@ def create_app(services: RuntimeServices) -> FastAPI:
         events = BrowserEventMux(
             services.bus,
             ("waveform.exg", "waveform.acc", "waveform.config", "waveform.reset"),
+            # Sample batches are ordered data, not latest-value status. Match
+            # exg_program2's plot queue and retain every pending batch.
+            capacities={"waveform.exg": None, "waveform.acc": None},
         )
         event_task: asyncio.Task | None = None
         client_task: asyncio.Task | None = None

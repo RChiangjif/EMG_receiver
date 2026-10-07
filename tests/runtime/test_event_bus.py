@@ -27,6 +27,19 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await subscription.get(), "first")
 
+    async def test_unbounded_subscription_keeps_every_value(self):
+        bus = EventBus()
+        subscription = bus.subscribe("waveform", capacity=None)
+
+        for value in range(100):
+            bus.publish("waveform", value)
+
+        self.assertEqual(
+            [subscription.get_nowait() for _ in range(100)],
+            list(range(100)),
+        )
+        self.assertEqual(subscription.dropped_count, 0)
+
     async def test_closed_subscription_no_longer_receives_events(self):
         bus = EventBus()
         subscription = bus.subscribe("status", capacity=1)

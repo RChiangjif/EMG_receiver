@@ -66,11 +66,11 @@ The connection then receives only new binary EXG and ACC frames. It starts at
 the current device packet and does not replay old waveform history. Reconnect
 creates empty browser buffers and starts again from the then-current packet.
 
-EXG and ACC each use an exact event-bus subscription with capacity one and
-drop-oldest behavior. A slow preview client can lose an obsolete display batch,
-but it cannot block device ingestion, plugins, or recording. Absolute sample
-indices in each frame let the browser recognize a preview gap rather than
-silently compressing time.
+EXG and ACC each use an exact unbounded event-bus subscription, matching the
+legacy plot queue that drains every pending device packet in order. A temporarily
+busy event loop therefore does not create holes in the live preview. The local
+WebSocket consumer remains independent from device ingestion, plugins, and
+recording.
 
 ## Binary Protocol
 
@@ -168,8 +168,7 @@ can place them against its local ring buffer.
 ## Failure Isolation
 
 - A waveform WebSocket disconnect affects only live preview.
-- A slow client drops only obsolete preview batches through its capacity-one
-  subscription.
+- A temporarily slow client retains pending preview batches in source order.
 - Binary encode/decode errors do not affect plugins, BLE ingestion, or recording.
 - MediaPipe and EMG results remain on `/api/v1/events` and cannot be displaced
   by waveform traffic.
@@ -186,7 +185,7 @@ Focused automated coverage will verify:
 - all samples are accepted while a fake animation clock verifies foreground
   rendering at 60 FPS without duplicating or interpolating samples;
 - raw server-side recording remains complete when no waveform client exists or
-  when the preview subscription drops batches;
+  while the preview subscription has pending batches;
 - module events remain independent from waveform traffic;
 - state responses no longer include waveform arrays.
 

@@ -593,6 +593,31 @@ class BrowserEventMuxTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await mux.close()
 
+    async def test_waveform_stream_keeps_back_to_back_batches_in_source_order(self):
+        from emg_receiver.app import BrowserEventMux
+
+        bus = EventBus()
+        mux = BrowserEventMux(
+            bus,
+            ("waveform.exg",),
+            capacities={"waveform.exg": None},
+        )
+        try:
+            for index in (0, 13, 26):
+                bus.publish("waveform.exg", {"first_sample_index": index})
+
+            received = [
+                await asyncio.wait_for(mux.get(), timeout=1)
+                for _ in range(3)
+            ]
+
+            self.assertEqual(
+                [payload["first_sample_index"] for _stream, payload in received],
+                [0, 13, 26],
+            )
+        finally:
+            await mux.close()
+
 
 class PluginFrontendApiTests(unittest.TestCase):
     def test_frontend_route_serves_only_the_declared_javascript(self):
