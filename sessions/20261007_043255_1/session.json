@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "session_id": "20261007_043255_1",
+  "state": "completed",
+  "started_epoch_ns": 1791318775492507392,
+  "started_time": "2026-10-07T04:32:55.492+08:00",
+  "stopped_epoch_ns": 1791318916925367631,
+  "recording_started_perf_ns": 151260450240611,
+  "recording_stopped_perf_ns": 151401883100767,
+  "settings": {
+    "device_name": "EXG_34DA4082",
+    "channels": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "waveform_filter": {
+      "low_hz": 5.0,
+      "high_hz": 40.0
+    },
+    "sessions_directory": "/home/ray/proj/EMG_receiver/sessions",
+    "plugin_settings": {
+      "camera": {
+        "source": "/dev/video0",
+        "fourcc": "MJPG",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "min_fps": 20,
+        "buffer_size": 2,
+        "mirror": false
+      },
+      "mediapipe_gesture": {
+        "max_hands": 1,
+        "confidence": 0.5
+      },
+      "mediapipe_body_state": {
+        "confidence": 0.7
+      },
+      "emg_hand_state": {}
+    }
+  },
+  "channels": [
+    "CH1",
+    "CH2",
+    "CH3",
+    "CH4"
+  ],
+  "plugins": [
+    {
+      "id": "camera",
+      "name": "Camera",
+      "version": "1.0.0"
+    },
+    {
+      "id": "mediapipe_body_state",
+      "name": "Body State",
+      "version": "1.0.0"
+    },
+    {
+      "id": "mediapipe_gesture",
+      "name": "Hand Gesture (MediaPipe)",
+      "version": "1.0.0"
+    }
+  ],
+  "outputs": [
+    "exg/samples.csv",
+    "exg/time_sync.json",
+    "events.ndjson"
+  ],
+  "warnings": [],
+  "failure_reason": null
+}

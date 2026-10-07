@@ -1,0 +1,3 @@
+{"type":"session.starting","timestamp_ns":1791319009372069960,"source":"session","payload":{}}
+{"type":"session.recording","timestamp_ns":1791319009372984115,"source":"session","payload":{}}
+{"type":"session.completed","timestamp_ns":1791319160212213225,"source":"session","payload":{"reason":null}}

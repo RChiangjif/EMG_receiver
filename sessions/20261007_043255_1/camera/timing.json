@@ -1,0 +1,21 @@
+{
+  "requested": {
+    "source": "/dev/video0",
+    "codec": "MJPG",
+    "width": 640,
+    "height": 480,
+    "fps": 30.0,
+    "buffer_size": 2
+  },
+  "negotiated": {
+    "codec": "MJPG",
+    "width": 640,
+    "height": 480,
+    "fps": 30.0
+  },
+  "first_frame_epoch_ns": 1791318775582579053,
+  "last_frame_epoch_ns": 1791318916831357024,
+  "frame_count": 1178,
+  "recording_started_perf_ns": 151260450240611,
+  "recording_stopped_perf_ns": 151401883100767
+}

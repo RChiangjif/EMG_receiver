@@ -16,9 +16,8 @@ emg_receiver.yaml
 reference/firmware/
 training_data/
 
-# Recorded EMG and camera data must stay local
+# Other local captures stay out of Git; demo sessions/ are versioned for Review
 data/
-sessions/
 session*.csv
 session*_recordingTime.txt
 legacy_sessions_backup_*.tar.gz

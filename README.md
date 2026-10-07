@@ -88,6 +88,25 @@ binary incremental frame，不重送整段歷史。瀏覽器以固定五秒 Type
 
 ## Session Review
 
+在另一台 Apple Silicon Mac 上複製此私人 repo，即可取得目前的四個示範 sessions 與
+`demo_model/artifacts/` 模型。使用原生 arm64 Python 3.11，從 repo 根目錄執行：
+
+```bash
+git clone https://github.com/RChiangjif/EMG_receiver.git
+cd EMG_receiver
+python3.11 -m venv .venv
+source .venv/bin/activate
+make install
+PYTHONPATH=src .venv/bin/python -m emg_receiver.cli serve --open --no-auto-connect
+```
+
+`--no-auto-connect` 可在沒有 EXG 裝置時先展示 Session Review；要展示 Live BLE
+功能，接上裝置後改用 `make run`。新 Mac 會使用自己的 `sessions/` 路徑與 camera
+預設來源 0，不需複製本機的 `emg_receiver.yaml`。錄製資料包含 EXG 與鏡頭影像，
+只應分享給有權存取此私人 repo 的人。四個 demo session 都附有 H.264 播放檔；
+若要比照目前的 Live 設定，請在頁面選取 CH1–CH4，並將顯示 bandpass 設為
+5–40 Hz，再啟用需要的 modules。
+
 同一個 `/` 頁面上方提供 `LIVE` 與 `SESSION REVIEW` 兩個 tab。切換 tab 不會重新
 載入頁面，也不會停止 BLE、背景錄製、Live modules 或 websocket。Review 只列出已有
 camera MP4 的 `completed`／`interrupted` session，保留實際目錄名稱（包括人工加上的
