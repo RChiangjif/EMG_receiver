@@ -1,3 +1,7 @@
+# Copy this file to emg_receiver.yaml only when local overrides are needed.
+# Camera source is intentionally omitted so the application selects 0 on
+# macOS and /dev/video0 on WSL2. Sessions default to the repository's
+# sessions/ directory and can be overridden with --sessions-dir.
 device_name: EXG_34DA4082
 channels:
 - 0
@@ -7,10 +11,8 @@ channels:
 waveform_filter:
   low_hz: 5.0
   high_hz: 40.0
-sessions_directory: /home/ray/proj/EMG_receiver/sessions
 plugin_settings:
   camera:
-    source: /dev/video0
     fourcc: MJPG
     width: 640
     height: 480
