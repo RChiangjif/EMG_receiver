@@ -70,7 +70,10 @@ class MediaPipeGesturePlugin:
             from .recognizer import create_recognizer
 
             self._recognizer_factory = create_recognizer
-        self._recognizer = self._recognizer_factory(context.settings)
+        self._recognizer = await asyncio.to_thread(
+            self._recognizer_factory,
+            context.settings,
+        )
         self._subscription = context.subscribe("camera.frames", capacity=1)
         self._task = asyncio.create_task(self._run())
 

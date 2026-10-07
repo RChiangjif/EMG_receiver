@@ -23,6 +23,26 @@ function fakeVideo() {
   };
 }
 
+function fakeAnimationClock() {
+  let nextId = 1;
+  const callbacks = new Map();
+  return {
+    callbacks,
+    request(callback) {
+      const id = nextId;
+      nextId += 1;
+      callbacks.set(id, callback);
+      return id;
+    },
+    cancel(id) { callbacks.delete(id); },
+    step() {
+      const pending = [...callbacks.values()];
+      callbacks.clear();
+      pending.forEach((callback) => callback());
+    },
+  };
+}
+
 const session = {
   session_key: 'latest(walking)',
   started_epoch_ns: 1_000_000_000,
@@ -100,6 +120,33 @@ test('multiple registry models enable independently and replay is cached', async
   assert.equal(replayCalls.filter(([path]) => path.endsWith('run-b--cnn')).length, 1);
 });
 
+test('model enable state renders before its full-session replay completes', async () => {
+  let finishReplay;
+  let replayRequested;
+  const requested = new Promise((resolve) => { replayRequested = resolve; });
+  const replayResponse = new Promise((resolve) => { finishReplay = resolve; });
+  const renders = [];
+  const controller = new ReviewController({
+    api: async (path) => {
+      if (path.endsWith('/state')) return {};
+      replayRequested();
+      return replayResponse;
+    },
+    video: fakeVideo(),
+    onModels: () => renders.push([...controller.enabledModels]),
+  });
+  controller.mode = 'review';
+  controller.sessionKey = 'session-a';
+
+  const enabling = controller.setModelEnabled('run-a--logistic', true);
+  await requested;
+
+  assert.deepEqual(renders, [['run-a--logistic']]);
+  finishReplay({ timestamps_ns: [], rising_probabilities: [] });
+  await enabling;
+  assert.deepEqual(renders, [['run-a--logistic'], ['run-a--logistic']]);
+});
+
 test('queued video events after returning live cannot update review playhead', async () => {
   let playheads = 0;
   const controller = new ReviewController({
@@ -112,6 +159,34 @@ test('queued video events after returning live cannot update review playhead', a
   controller.syncFromVideo();
 
   assert.equal(playheads, 0);
+});
+
+test('playing review samples video time every animation frame and stops in Live mode', async () => {
+  const clock = fakeAnimationClock();
+  const video = fakeVideo();
+  const playheads = [];
+  const controller = new ReviewController({
+    api: async () => [],
+    video,
+    onPlayhead: (value) => playheads.push(value),
+    requestFrame: (callback) => clock.request(callback),
+    cancelFrame: (id) => clock.cancel(id),
+  });
+  controller.mode = 'review';
+  controller.session = session;
+  video.duration = 10;
+
+  await controller.togglePlayback();
+  assert.equal(clock.callbacks.size, 1);
+  video.currentTime = 2.5;
+  clock.step();
+  video.currentTime = 5;
+  clock.step();
+
+  assert.deepEqual(playheads, [3_500_000_000, 6_000_000_000]);
+  assert.equal(clock.callbacks.size, 1);
+  await controller.activate('live');
+  assert.equal(clock.callbacks.size, 0);
 });
 
 test('stale session response cannot replace a newer selection', async () => {

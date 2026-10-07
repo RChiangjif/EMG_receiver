@@ -306,6 +306,47 @@ class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rows[1][3].endswith("+00:00"))
         await plugin.stop()
 
+    async def test_camera_encodes_preview_only_while_a_preview_client_is_subscribed(self):
+        bus = EventBus()
+        capture = BlockingCapture()
+        encoded = []
+        plugin = CameraPlugin(
+            capture_factory=lambda *_args: capture,
+            jpeg_encoder=lambda _frame: encoded.append("jpeg") or b"jpeg-data",
+        )
+        await plugin.start(PluginContext("camera", bus, {"source": 0}))
+        self.assertEqual(encoded, [])
+
+        previews = bus.subscribe("camera.preview", capacity=1)
+        plugin.process_frame(np.zeros((2, 3, 3), dtype=np.uint8))
+
+        self.assertEqual(await previews.get(), b"jpeg-data")
+        self.assertEqual(encoded, ["jpeg"])
+        previews.close()
+        await plugin.stop()
+
+    async def test_camera_preview_encoding_does_not_run_on_the_asyncio_thread(self):
+        bus = EventBus()
+        previews = bus.subscribe("camera.preview", capacity=1)
+        capture = BlockingCapture()
+        encoder_threads = []
+
+        def encode(_frame):
+            encoder_threads.append(threading.get_ident())
+            return b"jpeg-data"
+
+        plugin = CameraPlugin(
+            capture_factory=lambda *_args: capture,
+            jpeg_encoder=encode,
+        )
+        asyncio_thread = threading.get_ident()
+        await plugin.start(PluginContext("camera", bus, {"source": 0}))
+
+        self.assertEqual(await previews.get(), b"jpeg-data")
+        self.assertNotEqual(encoder_threads[0], asyncio_thread)
+        previews.close()
+        await plugin.stop()
+
     async def test_camera_stop_releases_blocking_capture_before_waiting_for_task(self):
         capture = BlockingCapture()
         plugin = CameraPlugin(
@@ -617,6 +658,21 @@ class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(recognizer.process_thread_id, event_loop_thread_id)
         await plugin.stop()
 
+    async def test_mediapipe_initialization_does_not_run_on_the_asyncio_thread(self):
+        factory_threads = []
+
+        def factory(_settings):
+            factory_threads.append(threading.get_ident())
+            return FakeRecognizer()
+
+        plugin = MediaPipeGesturePlugin(recognizer_factory=factory)
+        event_loop_thread_id = threading.get_ident()
+
+        await plugin.start(PluginContext("mediapipe_gesture", EventBus()))
+
+        self.assertNotEqual(factory_threads[0], event_loop_thread_id)
+        await plugin.stop()
+
     async def test_mediapipe_stop_waits_for_active_worker_before_closing(self):
         bus = EventBus()
         recognizer = SlowRecognizer()
@@ -811,6 +867,21 @@ class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("t_standing", rows[0])
             self.assertNotIn("state", rows[0])
             self.assertNotIn("knee_angle", rows[0])
+        await plugin.stop()
+
+    async def test_body_state_initialization_does_not_run_on_the_asyncio_thread(self):
+        factory_threads = []
+
+        def factory(_settings):
+            factory_threads.append(threading.get_ident())
+            return FakeBodyRecognizer()
+
+        plugin = MediaPipeBodyStatePlugin(recognizer_factory=factory)
+        event_loop_thread_id = threading.get_ident()
+
+        await plugin.start(PluginContext("mediapipe_body_state", EventBus()))
+
+        self.assertNotEqual(factory_threads[0], event_loop_thread_id)
         await plugin.stop()
 
     async def test_body_state_records_sit_to_stand_count_in_summary_json(self):

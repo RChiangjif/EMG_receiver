@@ -46,6 +46,8 @@ class CameraPlugin:
         self._context: PluginContext | None = None
         self._capture = None
         self._task: asyncio.Task[None] | None = None
+        self._preview_task: asyncio.Task[None] | None = None
+        self._preview_frame: np.ndarray | None = None
         self._running = False
         self._frame_id = 0
         self._recording_directory: Path | None = None
@@ -141,6 +143,10 @@ class CameraPlugin:
         if self._task is not None:
             await self._task
             self._task = None
+        if self._preview_task is not None:
+            await self._preview_task
+            self._preview_task = None
+        self._preview_frame = None
         if self._recording_directory is not None:
             await self.on_session_stop(None)
         if self._capture is not None:
@@ -236,7 +242,10 @@ class CameraPlugin:
         self._capture_times.append(capture_perf_ns)
         self._context.publish("camera.frames", camera_frame)
         assert self._jpeg_encoder is not None
-        self._context.publish("camera.preview", self._jpeg_encoder(frame))
+        if self._context.bus.has_subscribers("camera.preview"):
+            self._preview_frame = frame
+            if self._preview_task is None or self._preview_task.done():
+                self._preview_task = asyncio.create_task(self._encode_preview())
         if (
             self._last_status_ns is None
             or capture_perf_ns - self._last_status_ns >= 250_000_000
@@ -288,6 +297,25 @@ class CameraPlugin:
             self._recording_last_epoch_ns = capture_epoch_ns
             self._recording_frame_count += 1
         return camera_frame
+
+    async def _encode_preview(self) -> None:
+        try:
+            while self._preview_frame is not None:
+                frame = self._preview_frame
+                self._preview_frame = None
+                assert self._jpeg_encoder is not None
+                jpeg = await asyncio.to_thread(self._jpeg_encoder, frame)
+                if (
+                    self._context is not None
+                    and self._context.bus.has_subscribers("camera.preview")
+                ):
+                    self._context.publish("camera.preview", jpeg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._running = False
+            if self._context is not None:
+                self._context.report_error(error)
 
     def _prepare_frame(self, frame: np.ndarray) -> np.ndarray:
         return frame[:, ::-1].copy() if self._mirror else frame

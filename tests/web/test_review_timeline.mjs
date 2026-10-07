@@ -8,6 +8,7 @@ import {
   mediaTimeForTimestamp,
   modelTimelineGeometry,
   nearestFrameIndex,
+  timestampForMediaTime,
 } from '../../src/emg_receiver/web/static/review_timeline.js';
 
 
@@ -31,6 +32,14 @@ test('seek maps nearest frame index into MP4 media duration', () => {
 test('playback rate corrects MP4 duration against recorded timestamp range', () => {
   assert.equal(correctedPlaybackRate(frames, 7), 20);
   assert.equal(correctedPlaybackRate([], 7), 1);
+});
+
+test('video playback interpolates a continuous recorded timestamp between camera frames', () => {
+  assert.equal(timestampForMediaTime(frames, 0, 6), 1_000_000_000);
+  assert.equal(timestampForMediaTime(frames, 1.5, 6), 1_050_000_000);
+  assert.equal(timestampForMediaTime(frames, 3, 6), 1_100_000_000);
+  assert.equal(timestampForMediaTime(frames, 4.5, 6), 1_225_000_000);
+  assert.equal(timestampForMediaTime(frames, 6, 6), 1_350_000_000);
 });
 
 test('model geometry keeps probability at inference time and marker at trigger time', () => {

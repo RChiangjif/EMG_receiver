@@ -30,12 +30,19 @@ export function correctedPlaybackRate(frames, durationSeconds) {
 
 export function timestampForMediaTime(frames, mediaTime, durationSeconds) {
   if (!Array.isArray(frames) || frames.length === 0) return null;
-  if (!(durationSeconds > 0)) return Number(frames[0].timestamp_ns);
-  const ordinal = Math.max(0, Math.min(
+  if (frames.length === 1 || !(durationSeconds > 0)) {
+    return Number(frames[0].timestamp_ns);
+  }
+  const position = Math.max(0, Math.min(
     frames.length - 1,
-    Math.round(mediaTime / durationSeconds * (frames.length - 1)),
+    Number(mediaTime) / durationSeconds * (frames.length - 1),
   ));
-  return Number(frames[ordinal].timestamp_ns);
+  const before = Math.floor(position);
+  const after = Math.min(frames.length - 1, before + 1);
+  const fraction = position - before;
+  const beforeTimestamp = Number(frames[before].timestamp_ns);
+  const afterTimestamp = Number(frames[after].timestamp_ns);
+  return beforeTimestamp + (afterTimestamp - beforeTimestamp) * fraction;
 }
 
 export function modelTimelineGeometry(series, { startNs, endNs, width, height }) {

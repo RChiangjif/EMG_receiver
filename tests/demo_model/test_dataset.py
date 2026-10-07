@@ -13,6 +13,7 @@ from demo_model.dataset import (
     build_session_dataset,
     build_windows,
     classify_window,
+    extract_feature_batch,
     extract_features,
     is_walking_session,
     window_is_counter_continuous,
@@ -32,6 +33,23 @@ SAMPLE_PERIOD_NS = 4_000_000
 class DatasetTests(unittest.TestCase):
     def test_model_input_uses_one_second_of_exg(self):
         self.assertEqual(WINDOW_SAMPLES, 250)
+
+    def test_batched_features_match_scalar_features(self):
+        rng = np.random.default_rng(19)
+        for window_samples in (125, 250):
+            with self.subTest(window_samples=window_samples):
+                windows = rng.normal(size=(7, 4, window_samples))
+                expected = np.stack([
+                    extract_features(window, window_samples=window_samples)
+                    for window in windows
+                ])
+
+                actual = extract_feature_batch(
+                    windows,
+                    window_samples=window_samples,
+                )
+
+                np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
 
     def test_build_windows_supports_125_and_250_samples(self):
         self.assertEqual(window_samples_for_seconds(0.5), 125)

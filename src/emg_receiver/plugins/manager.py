@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
@@ -41,6 +42,7 @@ class PluginManager:
         self._instances: dict[str, Plugin] = {}
         self._modules: dict[str, ModuleType] = {}
         self._mutations_locked = False
+        self._mutation_lock = asyncio.Lock()
 
     def discover(self) -> tuple[PluginManifest, ...]:
         discovered: dict[str, PluginStatus] = {}
@@ -98,7 +100,9 @@ class PluginManager:
 
     async def enable(self, plugin_id: str) -> None:
         self._require_mutable()
-        await self._enable(plugin_id, stack=())
+        async with self._mutation_lock:
+            self._require_mutable()
+            await self._enable(plugin_id, stack=())
 
     async def _enable(self, plugin_id: str, stack: tuple[str, ...]) -> None:
         status = self.status(plugin_id)
@@ -142,6 +146,11 @@ class PluginManager:
 
     async def disable(self, plugin_id: str) -> None:
         self._require_mutable()
+        async with self._mutation_lock:
+            self._require_mutable()
+            await self._disable(plugin_id)
+
+    async def _disable(self, plugin_id: str) -> None:
         status = self.status(plugin_id)
         if status.state == "disabled":
             return

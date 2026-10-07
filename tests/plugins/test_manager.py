@@ -230,6 +230,33 @@ def create_plugin(): return ExamplePlugin()
             await manager.disable("camera")
             self.assertEqual(manager.status("camera").state, "disabled")
 
+    async def test_concurrent_enable_requests_start_plugin_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "starts.txt"
+            source = f'''import asyncio
+from pathlib import Path
+class ExamplePlugin:
+    async def start(self, context):
+        await asyncio.sleep(0.01)
+        with Path({str(marker)!r}).open("a", encoding="utf-8") as output:
+            output.write("started\\n")
+    async def stop(self): pass
+    async def on_session_start(self, session): pass
+    async def on_session_stop(self, session): pass
+def create_plugin(): return ExamplePlugin()
+'''
+            write_plugin(root, "slow", source=source)
+            manager = PluginManager(root, EventBus())
+            manager.discover()
+
+            await asyncio.gather(
+                manager.enable("slow"),
+                manager.enable("slow"),
+            )
+
+            self.assertEqual(marker.read_text(encoding="utf-8"), "started\n")
+
     async def test_failed_plugin_is_isolated_from_running_plugin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

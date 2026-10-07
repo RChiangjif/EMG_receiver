@@ -127,6 +127,58 @@ def extract_features(
     return np.asarray(features, dtype=np.float64)
 
 
+def extract_feature_batch(
+    windows: np.ndarray,
+    *,
+    window_samples: int = WINDOW_SAMPLES,
+) -> np.ndarray:
+    """Vectorized equivalent of ``extract_features`` for replay inference."""
+    values = np.asarray(windows, dtype=np.float64)
+    if values.ndim != 3 or values.shape[1:] != (4, window_samples):
+        raise ValueError(
+            "EXG windows must have shape "
+            f"(N, 4, {window_samples}), got {values.shape}"
+        )
+    if values.shape[0] == 0:
+        return np.empty((0, len(FEATURE_NAMES)), dtype=np.float64)
+
+    values_mv = values * 1000.0
+    differences = np.diff(values_mv, axis=2)
+    spectrum = np.abs(
+        np.fft.rfft(values_mv * np.hanning(window_samples), axis=2)
+    ) ** 2
+    time_features = np.stack(
+        (
+            np.mean(values_mv, axis=2),
+            np.std(values_mv, axis=2),
+            np.mean(np.abs(values_mv), axis=2),
+            np.ptp(values_mv, axis=2),
+            np.mean(np.abs(differences), axis=2),
+            np.sqrt(np.mean(differences**2, axis=2)),
+            np.quantile(np.abs(values_mv), 0.90, axis=2),
+            np.mean(np.abs(differences) > 0.03, axis=2),
+        ),
+        axis=2,
+    )
+    frequencies = np.fft.rfftfreq(window_samples, d=1.0 / SAMPLE_RATE)
+    band_features = np.stack(
+        tuple(
+            np.log10(
+                np.sum(
+                    spectrum[:, :, (frequencies >= low_hz) & (frequencies < high_hz)],
+                    axis=2,
+                )
+                + 1e-12
+            )
+            for low_hz, high_hz in BANDS_HZ
+        ),
+        axis=2,
+    )
+    return np.concatenate((time_features, band_features), axis=2).reshape(
+        values.shape[0], -1
+    )
+
+
 def build_windows(
     timestamps_ns: np.ndarray,
     counters: np.ndarray,

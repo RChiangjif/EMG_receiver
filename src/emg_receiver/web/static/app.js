@@ -8,18 +8,18 @@ import {
   WaveformStreamStore,
   decodeWaveformFrame,
 } from '/static/waveform_stream.js?v=20261006-5';
-import { WaveformRenderer } from '/static/waveform_renderer.js?v=20261007-6';
+import { WaveformRenderer } from '/static/waveform_renderer.js?v=20261007-7';
 import {
   ReviewController,
   createReviewWaveformStore,
   modelModuleDetail,
-} from '/static/review_controller.js?v=20261007-5';
+} from '/static/review_controller.js?v=20261007-7';
 import {
   categoricalTimelineGeometry,
   modelTimelineGeometry,
   nearestFrameIndex,
   riseLabelGeometry,
-} from '/static/review_timeline.js?v=20261007-2';
+} from '/static/review_timeline.js?v=20261007-3';
 
 const ui = {
   ble: document.querySelector('#ble-state'),
@@ -196,9 +196,25 @@ function renderPlugins(plugins, locked) {
     detail.textContent = plugin.dependencies.join(', ') || 'NO DEPENDENCIES';
     text.append(name, document.createElement('br'), detail);
     const control = document.createElement('button');
-    control.textContent = plugin.state === 'running' ? 'DISABLE' : 'ENABLE';
+    control.textContent = {
+      loading: 'LOADING…',
+      stopping: 'STOPPING…',
+      running: 'DISABLE',
+    }[plugin.state] || 'ENABLE';
     control.disabled = locked || ['loading', 'stopping'].includes(plugin.state);
-    control.addEventListener('click', () => setPlugin(plugin.id, plugin.state !== 'running'));
+    control.addEventListener('click', async () => {
+      const enabled = plugin.state !== 'running';
+      control.disabled = true;
+      control.textContent = enabled ? 'LOADING…' : 'STOPPING…';
+      try {
+        await setPlugin(plugin.id, enabled);
+      } finally {
+        if (control.isConnected) {
+          control.disabled = false;
+          control.textContent = plugin.state === 'running' ? 'DISABLE' : 'ENABLE';
+        }
+      }
+    });
     const status = document.createElement('span');
     status.className = `plugin-state ${plugin.state}`;
     status.textContent = plugin.state;
@@ -265,13 +281,17 @@ function createTimeline(title) {
 
 function canvasFrame(canvas) {
   const ratio = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, Math.floor(canvas.clientWidth * ratio));
-  canvas.height = Math.max(1, Math.floor(canvas.clientHeight * ratio));
+  const width = Math.max(1, Math.floor(canvas.clientWidth * ratio));
+  const height = Math.max(1, Math.floor(canvas.clientHeight * ratio));
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
   const context = canvas.getContext('2d');
-  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.clearRect(0, 0, width, height);
   context.fillStyle = '#151a20';
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  return { context, width: canvas.width, height: canvas.height };
+  context.fillRect(0, 0, width, height);
+  return { context, width, height };
 }
 
 function drawBodyStateTimeline(canvas, session, playheadNs) {
@@ -356,51 +376,62 @@ function drawRecordedPluginTimeline(canvas, rows, playheadNs) {
   });
 }
 
-function renderReviewTimelines() {
+let reviewTimelineDraws = [];
+let reviewPoseIndex = null;
+
+function currentTimelinePlayhead() {
+  return dashboardMode === 'live'
+    ? Date.now() * 1_000_000
+    : Number(reviewController.playheadNs || 0);
+}
+
+function drawReviewTimelines(playhead = currentTimelinePlayhead()) {
+  reviewTimelineDraws.forEach((draw) => draw(playhead));
+}
+
+function rebuildReviewTimelines() {
   const session = reviewController.session;
-  const playhead = Number(reviewController.playheadNs || 0);
   const items = [];
   const draws = [];
   if (dashboardMode === 'review' && session) {
     if (cameraLabelEnabled) {
       const body = createTimeline('CAMERA LABEL · 135° BODY STATE');
       items.push(body.article);
-      draws.push(() => drawBodyStateTimeline(body.canvas, session, playhead));
+      draws.push((playhead) => drawBodyStateTimeline(body.canvas, session, playhead));
       const rise = createTimeline('CAMERA LABEL · RISING [t−100 ms, t)');
       items.push(rise.article);
-      draws.push(() => drawRiseLabelTimeline(
+      draws.push((playhead) => drawRiseLabelTimeline(
         rise.canvas, session.rise_timestamps_ns || [], playhead,
       ));
     }
     Object.entries(session.plugin_timelines || {}).forEach(([pluginId, rows]) => {
       const timeline = createTimeline(pluginId.replaceAll('_', ' ').toUpperCase());
       items.push(timeline.article);
-      draws.push(() => drawRecordedPluginTimeline(timeline.canvas, rows, playhead));
+      draws.push((playhead) => drawRecordedPluginTimeline(timeline.canvas, rows, playhead));
     });
   }
   reviewController.models.forEach((model) => {
     if (!reviewController.enabledModels.has(model.model_id)) return;
     const timeline = createTimeline(`${model.filename} · ${model.architecture.toUpperCase()}`);
-    let series = reviewController.replayFor(model.model_id);
-    if (dashboardMode === 'live') {
-      const events = reviewController.liveSeries.get(model.model_id) || [];
-      series = {
-        timestamps_ns: events.map((item) => item.timestamp_ns),
-        rising_probabilities: events.map((item) => item.rising_probability),
-        trigger_marker_timestamps_ns: events.filter((item) => item.triggered)
-          .map((item) => item.trigger_timestamp_ns),
-        threshold: model.threshold,
-      };
-    }
     items.push(timeline.article);
-    draws.push(() => drawModelTimeline(
-      timeline.canvas,
-      series,
-      dashboardMode === 'live' ? Date.now() * 1_000_000 : playhead,
-    ));
+    draws.push((playhead) => {
+      let series = reviewController.replayFor(model.model_id);
+      if (dashboardMode === 'live') {
+        const events = reviewController.liveSeries.get(model.model_id) || [];
+        series = {
+          timestamps_ns: events.map((item) => item.timestamp_ns),
+          rising_probabilities: events.map((item) => item.rising_probability),
+          trigger_marker_timestamps_ns: events.filter((item) => item.triggered)
+            .map((item) => item.trigger_timestamp_ns),
+          threshold: model.threshold,
+        };
+      }
+      drawModelTimeline(timeline.canvas, series, playhead);
+    });
   });
+  reviewTimelineDraws = draws;
   ui.reviewTimelines.replaceChildren(...items);
-  draws.forEach((draw) => draw());
+  drawReviewTimelines();
 }
 
 function renderReviewModels(models) {
@@ -420,12 +451,11 @@ function renderReviewModels(models) {
       button.disabled = true;
       await reviewController.setModelEnabled(model.model_id, !enabled);
       renderReviewModels(models);
-      renderReviewTimelines();
     });
     row.append(text, button);
     return row;
   }));
-  renderReviewTimelines();
+  rebuildReviewTimelines();
 }
 
 function renderReviewSession(session) {
@@ -443,7 +473,8 @@ function renderReviewSession(session) {
   ui.samples.textContent = `${session.exg.length} RECORDED SAMPLES`;
   ui.warmup.textContent = `${session.display_filter.low_hz}–${session.display_filter.high_hz} Hz · RECORDED DISPLAY FILTER`;
   if (dashboardMode === 'review') waveformRenderer.setStore(createReviewWaveformStore(session));
-  renderReviewTimelines();
+  reviewPoseIndex = null;
+  rebuildReviewTimelines();
 }
 
 function renderReviewSessions(sessions) {
@@ -467,13 +498,18 @@ function renderReviewPlayhead(playheadNs, session) {
   const end = Number(frames.at(-1)?.timestamp_ns ?? playheadNs);
   const elapsed = Math.max(0, (playheadNs - start) / 1_000_000_000);
   const duration = Math.max(0, (end - start) / 1_000_000_000);
-  ui.reviewProgress.value = String(elapsed);
-  ui.reviewTime.textContent = `${formatDuration(elapsed)} / ${formatDuration(duration)}`;
+  const progress = String(elapsed);
+  if (ui.reviewProgress.value !== progress) ui.reviewProgress.value = progress;
+  const timeLabel = `${formatDuration(elapsed)} / ${formatDuration(duration)}`;
+  if (ui.reviewTime.textContent !== timeLabel) ui.reviewTime.textContent = timeLabel;
   const poseIndex = nearestFrameIndex(session.body_timeline || [], playheadNs);
-  cameraOverlay.setRecordedPose(poseIndex >= 0
-    ? session.body_timeline[poseIndex].pose_landmarks
-    : []);
-  renderReviewTimelines();
+  if (poseIndex !== reviewPoseIndex) {
+    cameraOverlay.setRecordedPose(poseIndex >= 0
+      ? session.body_timeline[poseIndex].pose_landmarks
+      : []);
+    reviewPoseIndex = poseIndex;
+  }
+  drawReviewTimelines(playheadNs);
 }
 
 function switchDashboardMode(mode) {
@@ -488,6 +524,10 @@ function switchDashboardMode(mode) {
   ui.reviewVideo.hidden = mode !== 'review';
   ui.camera.hidden = mode === 'review' || !cameraStreaming;
   if (mode === 'review') {
+    if (cameraStreaming) {
+      ui.camera.removeAttribute('src');
+      cameraStreaming = false;
+    }
     ui.cameraPlaceholder.hidden = Boolean(reviewController.session);
     if (reviewController.session) renderReviewSession(reviewController.session);
     else {
@@ -496,6 +536,7 @@ function switchDashboardMode(mode) {
     }
     if (reviewController.playheadNs) renderReviewPlayhead(reviewController.playheadNs, reviewController.session);
   } else {
+    reviewPoseIndex = null;
     waveformRenderer.setLiveMode();
     waveformRenderer.setStore(waveformStore);
     if (state) {
@@ -503,7 +544,7 @@ function switchDashboardMode(mode) {
       renderCamera(state.plugins);
     }
   }
-  renderReviewTimelines();
+  rebuildReviewTimelines();
 }
 
 const reviewController = new ReviewController({
@@ -603,7 +644,7 @@ ui.reviewSession.addEventListener('change', () => reviewController.selectSession
 ui.cameraLabelToggle.addEventListener('click', () => {
   cameraLabelEnabled = !cameraLabelEnabled;
   ui.cameraLabelToggle.textContent = cameraLabelEnabled ? 'DISABLE' : 'ENABLE';
-  renderReviewTimelines();
+  rebuildReviewTimelines();
 });
 ui.reviewCameraToggle.addEventListener('click', () => reviewCameraView.toggle());
 ui.reviewBack.addEventListener('click', () => reviewController.skip(-5));
@@ -624,8 +665,15 @@ ui.reviewVideo.addEventListener('error', () => {
   ui.cameraState.textContent = 'RECORDED VIDEO ERROR';
 });
 ui.reviewVideo.addEventListener('timeupdate', () => reviewController.syncFromVideo());
-ui.reviewVideo.addEventListener('play', () => { ui.reviewPlay.textContent = 'PAUSE'; });
-ui.reviewVideo.addEventListener('pause', () => { ui.reviewPlay.textContent = 'PLAY'; });
+ui.reviewVideo.addEventListener('play', () => {
+  ui.reviewPlay.textContent = 'PAUSE';
+  reviewController.startPlaybackSync();
+});
+ui.reviewVideo.addEventListener('pause', () => {
+  ui.reviewPlay.textContent = 'PLAY';
+  reviewController.stopPlaybackSync();
+});
+ui.reviewVideo.addEventListener('ended', () => reviewController.stopPlaybackSync());
 
 ui.reconnect.addEventListener('click', async () => {
   ui.reconnect.disabled = true;
@@ -679,7 +727,7 @@ function connectEvents() {
     if (event.type.startsWith('plugin.result.sit_to_stand.')) {
       const modelId = event.type.slice('plugin.result.sit_to_stand.'.length);
       reviewController.onLiveModelEvent(modelId, event.payload);
-      if (dashboardMode === 'live') renderReviewTimelines();
+      if (dashboardMode === 'live') drawReviewTimelines();
     }
     if (event.type === 'state.snapshot') render(event.payload);
     else if (event.type === 'waveform.status') {

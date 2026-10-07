@@ -143,7 +143,6 @@ export class WaveformRenderer {
 
   setReviewPlayhead(playheadMs) {
     this.reviewPlayheadMs = Number(playheadMs);
-    this._backgrounds = new WeakMap();
   }
 
   setLiveMode() {

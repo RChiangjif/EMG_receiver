@@ -3,7 +3,7 @@ import {
   correctedPlaybackRate,
   mediaTimeForTimestamp,
   timestampForMediaTime,
-} from './review_timeline.js?v=20261007-1';
+} from './review_timeline.js?v=20261007-3';
 
 const reviewWaveformStores = new WeakMap();
 
@@ -53,6 +53,8 @@ export class ReviewController {
     onModels = () => {},
     onPlayhead = () => {},
     videoUrl = (key) => `/api/v1/review/sessions/${encodeURIComponent(key)}/video?format=h264-v1`,
+    requestFrame = (callback) => globalThis.requestAnimationFrame?.(callback) ?? null,
+    cancelFrame = (frameId) => globalThis.cancelAnimationFrame?.(frameId),
   }) {
     this.api = api;
     this.video = video;
@@ -62,6 +64,8 @@ export class ReviewController {
     this.onModels = onModels;
     this.onPlayhead = onPlayhead;
     this.videoUrl = videoUrl;
+    this.requestFrame = requestFrame;
+    this.cancelFrame = cancelFrame;
     this.mode = 'live';
     this.sessions = [];
     this.models = [];
@@ -76,6 +80,8 @@ export class ReviewController {
     this.autoplayed = false;
     this.selectionVersion = 0;
     this.activationVersion = 0;
+    this.playbackFrameId = null;
+    this._playbackTick = this._playbackTick.bind(this);
   }
 
   async loadModels() {
@@ -108,7 +114,10 @@ export class ReviewController {
         await this.selectSession(this.sessions[0].session_key, true);
       }
     } else {
-      if (this.mode === 'review') this.video?.pause();
+      if (this.mode === 'review') {
+        this.stopPlaybackSync();
+        this.video?.pause();
+      }
       this.selectionVersion += 1;
       this.mode = mode;
       this.onModeChange(mode);
@@ -126,6 +135,7 @@ export class ReviewController {
       ? Number(frames[0].timestamp_ns)
       : Number(this.session.started_epoch_ns || 0);
     if (this.video) {
+      this.stopPlaybackSync();
       this.video.pause();
       this.video.muted = true;
       this.video.src = this.videoUrl(sessionKey);
@@ -136,6 +146,7 @@ export class ReviewController {
     if (autoplay && this.mode === 'review' && !this.autoplayed && this.video) {
       this.autoplayed = true;
       await this.video.play();
+      this.startPlaybackSync();
     }
     for (const modelId of this.enabledModels) {
       if (version !== this.selectionVersion) return null;
@@ -162,6 +173,30 @@ export class ReviewController {
     if (timestamp !== null) this.setPlayhead(timestamp);
   }
 
+  _playbackTick() {
+    this.playbackFrameId = null;
+    if (this.mode !== 'review' || !this.video || this.video.paused) return;
+    this.syncFromVideo();
+    this.startPlaybackSync();
+  }
+
+  startPlaybackSync() {
+    if (
+      this.playbackFrameId !== null
+      || this.mode !== 'review'
+      || !this.video
+      || this.video.paused
+    ) return;
+    const frameId = this.requestFrame(this._playbackTick);
+    if (frameId !== null && frameId !== undefined) this.playbackFrameId = frameId;
+  }
+
+  stopPlaybackSync() {
+    if (this.playbackFrameId === null) return;
+    this.cancelFrame(this.playbackFrameId);
+    this.playbackFrameId = null;
+  }
+
   setPlayhead(timestampNs) {
     this.playheadNs = Number(timestampNs);
     this.onPlayhead(this.playheadNs, this.session);
@@ -176,10 +211,14 @@ export class ReviewController {
       Number(frames[0].timestamp_ns),
       Math.min(Number(frames.at(-1).timestamp_ns), Number(timestampNs)),
     );
+    this.stopPlaybackSync();
     this.video.pause();
     this.video.currentTime = mediaTimeForTimestamp(frames, target, this.video.duration);
     this.setPlayhead(target);
-    if (wasPlaying) await this.video.play();
+    if (wasPlaying) {
+      await this.video.play();
+      this.startPlaybackSync();
+    }
   }
 
   async skip(seconds) {
@@ -189,8 +228,13 @@ export class ReviewController {
 
   async togglePlayback() {
     if (!this.video) return;
-    if (this.video.paused) await this.video.play();
-    else this.video.pause();
+    if (this.video.paused) {
+      await this.video.play();
+      this.startPlaybackSync();
+    } else {
+      this.stopPlaybackSync();
+      this.video.pause();
+    }
   }
 
   async _loadReplay(modelId) {
@@ -209,6 +253,8 @@ export class ReviewController {
     });
     if (enabled) {
       this.enabledModels.add(modelId);
+      // Reflect the enabled state before a full-session replay finishes.
+      this.onModels(this.models);
       if (this.mode === 'review' && this.sessionKey) await this._loadReplay(modelId);
     } else {
       this.enabledModels.delete(modelId);

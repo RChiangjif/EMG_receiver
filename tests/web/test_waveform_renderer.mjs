@@ -177,6 +177,16 @@ test('renderer switches between live right-edge and centered review time ranges'
   assert.deepEqual(renderer.timeRange(12_000), { startMs: 7_000, endMs: 12_000 });
 });
 
+test('advancing review playhead preserves cached static waveform backgrounds', () => {
+  const renderer = new WaveformRenderer({ store: { windowSeconds: 5 } });
+  const backgrounds = renderer._backgrounds;
+
+  renderer.setReviewPlayhead(8_000);
+  renderer.setReviewPlayhead(8_017);
+
+  assert.equal(renderer._backgrounds, backgrounds);
+});
+
 test('recorded full-session ring uses sample rate rather than capacity for continuity', () => {
   const ring = new TypedRing(25_000, Float32Array, Number.NaN);
   ring.append(new Float32Array([0.1, 0.2]));
