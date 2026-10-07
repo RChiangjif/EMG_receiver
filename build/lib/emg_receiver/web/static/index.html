@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EMG Receiver</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard mode">
+    <button id="live-tab" type="button" role="tab" aria-selected="true" aria-controls="dashboard-content" tabindex="0">LIVE</button>
+    <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="dashboard-content" tabindex="-1">SESSION REVIEW</button>
+  </nav>
+  <header id="status-bar" class="status-bar" data-live-only>
+    <div><span class="eyebrow">RECEIVER</span><strong>EMG / EXG CONTROL</strong></div>
+    <dl class="telemetry">
+      <div><dt>BLE</dt><dd id="ble-state">IDLE</dd></div>
+      <div><dt>EXG DATA</dt><dd id="data-state">WAIT</dd></div>
+      <div><dt>TIME SYNC</dt><dd id="sync-state">WAIT</dd></div>
+      <div><dt>SESSION</dt><dd id="session-state">IDLE</dd></div>
+    </dl>
+    <div class="controls">
+      <button id="reconnect-button" type="button">RECONNECT</button>
+      <button id="record-button" type="button" class="danger">START</button>
+    </div>
+  </header>
+
+  <section id="review-controls" class="review-controls" aria-label="Session review controls" hidden>
+    <label>SESSION <select id="review-session"></select></label>
+    <button id="review-back" type="button">−5 S</button>
+    <button id="review-play" type="button">PAUSE</button>
+    <button id="review-forward" type="button">+5 S</button>
+    <input id="review-progress" type="range" min="0" max="0" step="0.001" value="0" aria-label="Recording position">
+    <output id="review-time">00:00 / 00:00</output>
+  </section>
+
+  <main id="dashboard-content">
+    <section class="panel waveform-panel">
+      <div class="panel-title">
+        <div><span class="index">01</span><h1>EXG WAVEFORM</h1></div>
+        <span id="sample-count" class="metric">0 SAMPLES</span>
+      </div>
+      <div id="waveform-grid" class="waveform-grid" aria-label="EXG waveforms">
+        <article class="channel-chart">
+          <label><input id="channel-toggle-1" type="checkbox" data-channel-index="0"> CH1</label>
+          <canvas id="waveform-1" class="waveform-canvas" data-waveform-channel="CH1" width="800" height="150" aria-label="CH1 waveform"></canvas>
+        </article>
+        <article class="channel-chart">
+          <label><input id="channel-toggle-2" type="checkbox" data-channel-index="1"> CH2</label>
+          <canvas id="waveform-2" class="waveform-canvas" data-waveform-channel="CH2" width="800" height="150" aria-label="CH2 waveform"></canvas>
+        </article>
+        <article class="channel-chart">
+          <label><input id="channel-toggle-3" type="checkbox" data-channel-index="2"> CH3</label>
+          <canvas id="waveform-3" class="waveform-canvas" data-waveform-channel="CH3" width="800" height="150" aria-label="CH3 waveform"></canvas>
+        </article>
+        <article class="channel-chart">
+          <label><input id="channel-toggle-4" type="checkbox" data-channel-index="3"> CH4</label>
+          <canvas id="waveform-4" class="waveform-canvas" data-waveform-channel="CH4" width="800" height="150" aria-label="CH4 waveform"></canvas>
+        </article>
+        <article class="channel-chart acc-chart" data-live-only>
+          <label>ACC <span id="acc-state">WAITING FOR DATA</span></label>
+          <canvas id="acc-waveform" class="waveform-canvas" width="800" height="150" aria-label="ACC X Y Z waveform"></canvas>
+        </article>
+      </div>
+      <div id="plugin-visualizations" class="plugin-visualizations" data-live-only></div>
+      <div id="review-timelines" class="plugin-visualizations"></div>
+      <div id="warmup" class="notice">WAITING FOR STREAM</div>
+    </section>
+
+    <aside>
+      <section class="panel">
+        <div class="panel-title"><div><span class="index">02</span><h2>MODULES</h2></div></div>
+        <form id="waveform-filter-form" class="module-options" data-live-only>
+          <div class="module-options-heading">
+            <strong>DISPLAY BANDPASS</strong>
+            <small id="waveform-filter-status">0.5–40 Hz · DISPLAY ONLY</small>
+          </div>
+          <div class="filter-controls">
+            <label for="waveform-filter-low">
+              LOW CUT
+              <span><input id="waveform-filter-low" type="number" min="0.1" max="124" step="0.1" required> Hz</span>
+            </label>
+            <label for="waveform-filter-high">
+              HIGH CUT
+              <span><input id="waveform-filter-high" type="number" min="0.2" max="124.9" step="0.1" required> Hz</span>
+            </label>
+            <button id="waveform-filter-apply" type="submit">APPLY</button>
+          </div>
+          <small>RAW RECORDING AND MODEL INPUT ARE UNAFFECTED</small>
+        </form>
+        <div id="plugins" class="plugin-list" data-live-only></div>
+        <div id="review-models" class="plugin-list"></div>
+      </section>
+
+      <section id="camera-panel" class="panel camera-panel">
+        <div class="panel-title">
+          <div><span class="index">03</span><h2>CAMERA</h2></div>
+          <span id="camera-state" class="metric">—</span>
+        </div>
+        <div class="camera-frame">
+          <div id="camera-placeholder" class="camera-placeholder">—</div>
+          <img id="camera-preview" alt="Camera preview" hidden>
+          <video id="review-video" muted playsinline hidden></video>
+          <canvas id="camera-overlay" aria-label="MediaPipe landmark overlay"></canvas>
+        </div>
+      </section>
+    </aside>
+  </main>
+  <script type="module" src="/static/app.js?v=20261007-8"></script>
+</body>
+</html>

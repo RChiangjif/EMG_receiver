@@ -1,0 +1,16 @@
+{
+  "architecture": "mlp",
+  "input": "48 extracted features",
+  "layers": [
+    {"type": "linear", "in_features": 48, "out_features": 32, "activation": "ReLU"},
+    {"type": "linear", "in_features": 32, "out_features": 16, "activation": "ReLU"},
+    {"type": "linear", "in_features": 16, "out_features": 2}
+  ],
+  "training": {
+    "optimizer": "Adam",
+    "learning_rate": 0.001,
+    "weight_decay": 0.0001,
+    "batch_size": 64,
+    "class_weighted": true
+  }
+}

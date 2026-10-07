@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from demo_model.labels import derive_rise_labels, observation_from_row
+from emg_receiver.web.waveform_stream import LivePreviewFilter
+
+
+FINAL_STATES = {"completed", "interrupted"}
+
+
+def _number(value: str) -> int | float | str | None:
+    if value == "":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            return float(value)
+        except ValueError:
+            return value
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    with path.open(newline="", encoding="utf-8") as source:
+        return [
+            {key: _number(value) for key, value in row.items()}
+            for row in csv.DictReader(source)
+        ]
+
+
+def _landmarks(row: dict[str, str], prefix: str) -> list[dict[str, float | None]]:
+    result = []
+    for index in range(33):
+        x = row.get(f"{prefix}_{index}_x")
+        if x in (None, ""):
+            return []
+        result.append({
+            component: float(row[f"{prefix}_{index}_{component}"])
+            if row.get(f"{prefix}_{index}_{component}") not in (None, "")
+            else None
+            for component in ("x", "y", "z", "visibility", "presence")
+        })
+    return result
+
+
+class ReviewService:
+    """Read finalized recording files without changing their on-disk schema."""
+
+    def __init__(self, sessions_root: str | Path) -> None:
+        self.sessions_root = Path(sessions_root)
+        self._root = self.sessions_root.resolve()
+
+    @staticmethod
+    def _file(directory: Path, *parts: str, required: bool = True) -> Path | None:
+        candidate = directory.joinpath(*parts)
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            if required:
+                raise KeyError(candidate)
+            return None
+        if not resolved.is_file() or not resolved.is_relative_to(directory):
+            if required:
+                raise KeyError(candidate)
+            return None
+        return resolved
+
+    def _session(self, session_key: str) -> tuple[Path, dict[str, Any]]:
+        key_path = Path(session_key)
+        if (
+            not session_key
+            or session_key in {".", ".."}
+            or len(key_path.parts) != 1
+            or key_path.name != session_key
+        ):
+            raise KeyError(session_key)
+        candidate = self._root / session_key
+        if candidate.is_symlink():
+            raise KeyError(session_key)
+        try:
+            directory = candidate.resolve(strict=True)
+        except OSError as error:
+            raise KeyError(session_key) from error
+        if not directory.is_dir() or directory.parent != self._root:
+            raise KeyError(session_key)
+        manifest_path = self._file(directory, "session.json")
+        self._file(directory, "camera", "video.mp4")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as error:
+            raise KeyError(session_key) from error
+        if not isinstance(manifest, dict) or manifest.get("state") not in FINAL_STATES:
+            raise KeyError(session_key)
+        try:
+            int(manifest["started_epoch_ns"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise KeyError(session_key) from error
+        return directory, manifest
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        if not self.sessions_root.is_dir():
+            return []
+        sessions = []
+        for directory in self.sessions_root.iterdir():
+            if not directory.is_dir():
+                continue
+            try:
+                _path, manifest = self._session(directory.name)
+            except KeyError:
+                continue
+            sessions.append({
+                "session_key": directory.name,
+                "state": manifest["state"],
+                "started_epoch_ns": int(manifest.get("started_epoch_ns", 0)),
+                "stopped_epoch_ns": manifest.get("stopped_epoch_ns"),
+                "started_time": manifest.get("started_time"),
+            })
+        return sorted(sessions, key=lambda item: item["started_epoch_ns"], reverse=True)
+
+    def video_path(self, session_key: str) -> Path:
+        directory, _manifest = self._session(session_key)
+        return self._file(directory, "camera", "video.mp4")
+
+    def session_path(self, session_key: str) -> Path:
+        directory, _manifest = self._session(session_key)
+        return directory
+
+    def load_session(self, session_key: str) -> dict[str, Any]:
+        directory, manifest = self._session(session_key)
+        try:
+            exg_path = self._file(directory, "exg", "samples.csv")
+            frames_path = self._file(directory, "camera", "frames.csv")
+        except KeyError as error:
+            raise ValueError("session is missing recorded EXG or camera timestamps")
+
+        exg = []
+        for row in _read_rows(exg_path):
+            exg.append({
+                "timestamp_ns": int(row["timestamp_ns"]),
+                "counter": int(row["counter"]),
+                **{channel: float(row[channel]) for channel in ("CH1", "CH2", "CH3", "CH4")},
+            })
+        display_filter = manifest.get("settings", {}).get("waveform_filter", {})
+        if exg:
+            preview_filter = LivePreviewFilter(
+                sample_rate=250,
+                channel_count=4,
+                low_hz=float(display_filter.get("low_hz", 0.5)),
+                high_hz=float(display_filter.get("high_hz", 40.0)),
+            )
+            raw_channels = np.asarray([
+                [row[f"CH{channel}"] for row in exg]
+                for channel in range(1, 5)
+            ])
+            filtered_channels = preview_filter.process(raw_channels)
+            for index, row in enumerate(exg):
+                for channel in range(1, 5):
+                    row[f"display_CH{channel}"] = float(filtered_channels[channel - 1, index])
+        camera_frames = [
+            {"frame_id": int(row["frame_id"]), "timestamp_ns": int(row["timestamp_ns"])}
+            for row in _read_rows(frames_path)
+        ]
+
+        body_timeline = []
+        observations = ()
+        body_path = self._file(
+            directory, "plugins", "mediapipe_body_state", "predictions.csv", required=False,
+        )
+        if body_path is not None:
+            with body_path.open(newline="", encoding="utf-8") as source:
+                body_rows = list(csv.DictReader(source))
+            observations = tuple(observation_from_row(row) for row in body_rows)
+            for row, observation in zip(body_rows, observations):
+                body_timeline.append({
+                    "frame_id": int(row["frame_id"]),
+                    "timestamp_ns": observation.timestamp_ns,
+                    "state": observation.state,
+                    "knee_angle": observation.knee_angle,
+                    "hip_angle": observation.hip_angle,
+                    "pose_landmarks": _landmarks(row, "pose"),
+                    "pose_world_landmarks": _landmarks(row, "world"),
+                })
+        labels = derive_rise_labels(observations)
+
+        plugin_timelines: dict[str, list[dict[str, Any]]] = {}
+        plugins_root = directory / "plugins"
+        if plugins_root.is_dir() and not plugins_root.is_symlink():
+            for plugin in plugins_root.iterdir():
+                if plugin.is_symlink() or not plugin.is_dir() or plugin.name == "mediapipe_body_state":
+                    continue
+                predictions = self._file(directory, "plugins", plugin.name, "predictions_20hz.csv", required=False)
+                if predictions is None:
+                    predictions = self._file(directory, "plugins", plugin.name, "predictions.csv", required=False)
+                if predictions is not None:
+                    plugin_timelines[plugin.name] = _read_rows(predictions)
+
+        return {
+            "session_key": session_key,
+            "state": manifest["state"],
+            "started_epoch_ns": int(manifest.get("started_epoch_ns", 0)),
+            "stopped_epoch_ns": manifest.get("stopped_epoch_ns"),
+            "display_filter": display_filter,
+            "exg": exg,
+            "camera_frames": camera_frames,
+            "body_timeline": body_timeline,
+            "rise_timestamps_ns": list(labels.rise_timestamps_ns),
+            "plugin_timelines": plugin_timelines,
+        }

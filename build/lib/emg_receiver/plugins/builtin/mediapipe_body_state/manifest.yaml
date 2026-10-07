@@ -1,0 +1,15 @@
+id: mediapipe_body_state
+name: Body State
+version: 1.0.0
+dependencies: [camera]
+consumes: [camera.frames]
+produces: [plugin.result.mediapipe_body_state]
+frontend_module: frontend.js
+supports_recording: true
+settings_schema:
+  model:
+    type: string
+    default: assets/pose_landmarker_lite.task
+  confidence:
+    type: number
+    default: 0.7
