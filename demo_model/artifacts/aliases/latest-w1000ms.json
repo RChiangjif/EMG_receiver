@@ -1,0 +1,8 @@
+{
+  "run_id": "20261007T054705872720Z-w1000ms-e0020-s7-c0e7225a",
+  "run_path": "runs/20261007T054705872720Z-w1000ms-e0020-s7-c0e7225a",
+  "schema_version": 1,
+  "selected_architecture": "cnn",
+  "window_ms": 1000,
+  "window_samples": 250
+}

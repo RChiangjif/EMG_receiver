@@ -1,0 +1,32 @@
+{
+  "runs": [
+    {
+      "dataset_sha256": "c0e7225ad236d96c9f2cb9d23553f5808a835eec7f2788cf78a6f91ce5380657",
+      "path": "runs/20261006T233642448113Z-w0500ms-e0020-s7-c0e7225a",
+      "run_id": "20261006T233642448113Z-w0500ms-e0020-s7-c0e7225a",
+      "selected_architecture": "cnn",
+      "source_sha256": "a128e72a14503674d1fa9702bc55673ddbb0da3853db731fe5b5370ee0ea2bb6",
+      "window_ms": 500,
+      "window_samples": 125
+    },
+    {
+      "dataset_sha256": "c0e7225ad236d96c9f2cb9d23553f5808a835eec7f2788cf78a6f91ce5380657",
+      "path": "runs/20261006T233821306212Z-w1000ms-e0020-s7-c0e7225a",
+      "run_id": "20261006T233821306212Z-w1000ms-e0020-s7-c0e7225a",
+      "selected_architecture": "cnn",
+      "source_sha256": "a128e72a14503674d1fa9702bc55673ddbb0da3853db731fe5b5370ee0ea2bb6",
+      "window_ms": 1000,
+      "window_samples": 250
+    },
+    {
+      "dataset_sha256": "c0e7225ad236d96c9f2cb9d23553f5808a835eec7f2788cf78a6f91ce5380657",
+      "path": "runs/20261007T054705872720Z-w1000ms-e0020-s7-c0e7225a",
+      "run_id": "20261007T054705872720Z-w1000ms-e0020-s7-c0e7225a",
+      "selected_architecture": "cnn",
+      "source_sha256": "e9c39229ff9ae6c8215c181df4e2046dde8b1e3c9ef334b0fe4b3add7e695ca9",
+      "window_ms": 1000,
+      "window_samples": 250
+    }
+  ],
+  "schema_version": 1
+}

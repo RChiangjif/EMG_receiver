@@ -1,0 +1,56 @@
+{
+  "architecture": "mlp",
+  "deployment": {
+    "cooldown_ns": 1000000000,
+    "decision_threshold": 0.9
+  },
+  "evaluation": {
+    "event_f1": 0.0970873786407767,
+    "event_precision": 0.18518518518518517,
+    "event_recall": 0.06578947368421052,
+    "false_negative": 71,
+    "false_positive": 22,
+    "npz_bytes": 13499,
+    "p50_ms": 0.0136215,
+    "p95_ms": 0.026510049999999997,
+    "parameter_count": 2130,
+    "threshold": 0.9,
+    "true_positive": 5,
+    "walking_false_triggers": 3,
+    "walking_false_triggers_per_minute": 1.1915532854936306
+  },
+  "experiment": {
+    "epochs": 20,
+    "run_id": "20261007T054705872720Z-w1000ms-e0020-s7-c0e7225a",
+    "seed": 7,
+    "window_ms": 1000,
+    "window_samples": 250
+  },
+  "input": "48 extracted features",
+  "layers": [
+    {
+      "activation": "ReLU",
+      "in_features": 48,
+      "out_features": 32,
+      "type": "linear"
+    },
+    {
+      "activation": "ReLU",
+      "in_features": 32,
+      "out_features": 16,
+      "type": "linear"
+    },
+    {
+      "in_features": 16,
+      "out_features": 2,
+      "type": "linear"
+    }
+  ],
+  "training": {
+    "batch_size": 64,
+    "class_weighted": true,
+    "learning_rate": 0.001,
+    "optimizer": "Adam",
+    "weight_decay": 0.0001
+  }
+}

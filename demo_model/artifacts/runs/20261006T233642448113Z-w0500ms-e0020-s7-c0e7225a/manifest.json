@@ -1,0 +1,89 @@
+{
+  "config": {
+    "epochs": 20,
+    "seed": 7,
+    "window_ms": 500,
+    "window_samples": 125
+  },
+  "created_at_utc": "20261006T233642448113Z",
+  "dataset_files": [
+    {
+      "bytes": 4093587,
+      "path": "20261007_040658_1/exg/samples.csv",
+      "sha256": "2ba04ee6cc879bc66ad50ac9fd4b9307093fcc16cb070dbd6449598eb58dfe77"
+    },
+    {
+      "bytes": 7275843,
+      "path": "20261007_040658_1/plugins/mediapipe_body_state/predictions.csv",
+      "sha256": "57684d4c7bbdf2477ff4147e07ea3021a10b18db9ad0ad30a2a854fd66290f76"
+    },
+    {
+      "bytes": 4480572,
+      "path": "20261007_041641_1(walking)/exg/samples.csv",
+      "sha256": "8c41c1d5280269ea600f380c1024856f30b4ceeac5e8f7c548a24de378aa759c"
+    },
+    {
+      "bytes": 109533,
+      "path": "20261007_041641_1(walking)/plugins/mediapipe_body_state/predictions.csv",
+      "sha256": "5b9d93b5c227c9a38f5934a4d95d643dbf93291337d8f5d9a410f1c478fea8c6"
+    },
+    {
+      "bytes": 4196922,
+      "path": "20261007_043255_1/exg/samples.csv",
+      "sha256": "95a75e7a01f1d2d6ad62a833dadcb7530400ad2702c97c9f9d8782a5957f86df"
+    },
+    {
+      "bytes": 7191412,
+      "path": "20261007_043255_1/plugins/mediapipe_body_state/predictions.csv",
+      "sha256": "4c21c9e1ef2a63c5e07ad373a74f07abd32a2c2623dc565292350c3c64a1b76e"
+    },
+    {
+      "bytes": 4475456,
+      "path": "20261007_043649_1/exg/samples.csv",
+      "sha256": "495bc07ae726475e7e407adaa587f1a0f2dfabce369eb7eb2f6b91eaed6f57a4"
+    },
+    {
+      "bytes": 7742262,
+      "path": "20261007_043649_1/plugins/mediapipe_body_state/predictions.csv",
+      "sha256": "04dca690cde7bcd7e62111c6d342ec86af57b7457f1406ea8fc343af7c842daf"
+    }
+  ],
+  "dataset_sha256": "c0e7225ad236d96c9f2cb9d23553f5808a835eec7f2788cf78a6f91ce5380657",
+  "environment": {
+    "numpy": "2.2.6",
+    "python": "3.10.12",
+    "scipy": "1.15.3",
+    "torch": "2.14.1+cpu"
+  },
+  "git": {
+    "commit": "0173e7e79cf83e05cebd53cab7bda062c0ed1754",
+    "dirty": true
+  },
+  "models": {
+    "cnn": "models/cnn/model.npz",
+    "logistic": "models/logistic/model.npz",
+    "mlp": "models/mlp/model.npz"
+  },
+  "parameters": {
+    "cnn": "models/cnn/parameters.json",
+    "logistic": "models/logistic/parameters.json",
+    "mlp": "models/mlp/parameters.json"
+  },
+  "reports": {
+    "exclusions.csv": "exclusions.csv",
+    "labels.csv": "labels.csv",
+    "metrics.json": "metrics.json",
+    "oof_predictions.csv": "oof_predictions.csv"
+  },
+  "run_id": "20261006T233642448113Z-w0500ms-e0020-s7-c0e7225a",
+  "schema_version": 1,
+  "selected_architecture": "cnn",
+  "session_ids": [
+    "20261007_040658_1",
+    "20261007_041641_1(walking)",
+    "20261007_043255_1",
+    "20261007_043649_1"
+  ],
+  "source_sha256": "a128e72a14503674d1fa9702bc55673ddbb0da3853db731fe5b5370ee0ea2bb6",
+  "status": "complete"
+}

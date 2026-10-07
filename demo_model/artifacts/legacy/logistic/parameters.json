@@ -1,0 +1,12 @@
+{
+  "architecture": "logistic",
+  "artifact": {
+    "baseline_seconds": 5.0,
+    "cooldown_ns": 1000000000,
+    "decision_threshold": 0.85,
+    "format_version": 1,
+    "sample_rate": 250,
+    "window_samples": 250
+  },
+  "training": "not recorded in legacy artifact"
+}

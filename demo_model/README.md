@@ -92,7 +92,8 @@ PYTHONPATH=src:. .venv/bin/python -m demo_model.replay \
 
 ## Generated artifacts
 
-`demo_model/artifacts/` is intentionally git-ignored. Each completed run is
+`demo_model/artifacts/` is versioned so another checkout can load the same
+checksum-verified models in Live and Session Review. Each completed run is
 immutable evidence with this layout:
 
 ```text
@@ -156,9 +157,11 @@ PYTHONPATH=src:. .venv/bin/python -m demo_model.registry rebuild \
 ```
 
 An interrupted run remains outside the index under `runs/.staging/`; a later
-successful run does not overwrite it or any completed run. Back up the entire
-ignored `demo_model/artifacts/` directory to retain models, reports, aliases,
-data/source fingerprints, environment versions, and checksums together.
+successful run does not overwrite it or any completed run. Keep the entire
+`demo_model/artifacts/` directory together to retain models, reports, aliases,
+data/source fingerprints, environment versions, and checksums. Recorded sessions
+are still excluded from Git; copy the needed `sessions/` separately to review
+their waveforms and camera data on another device.
 
 Each run's selected architecture uses out-of-fold event F1, followed by
 parameter count, NPZ size, and p95 inference latency. Choosing a promoted model

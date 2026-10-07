@@ -16,7 +16,7 @@
 - Support exactly the approved 125-sample (0.5 s) and 250-sample (1.0 s) CH1-CH4 inputs at 250 Hz in the first registry version.
 - Keep all six model files; never use `best_model.npz` as the only surviving copy of a run.
 - Training may update `latest-w0500ms.json` or `latest-w1000ms.json`, but must never update `promoted.json`; promotion is a separate explicit command.
-- Store generated runs under the already git-ignored `demo_model/artifacts/`; source, tests, plans, and documentation remain versioned.
+- Store generated runs under `demo_model/artifacts/`; the completed artifact store is versioned along with source, tests, plans, and documentation for cross-device Review.
 - Preserve loading of existing format-version-1 NPZ files while adding provenance metadata to new artifacts.
 - Continue working directly in the current checkout as previously authorized; do not change unrelated application logic.
 
@@ -294,7 +294,7 @@ git commit -m "feat: compare preserved demo model runs"
 
 - [ ] **Step 1: Document the lifecycle**
 
-Explain that `runs/` is immutable evidence, `latest-*` is convenience, `promoted.json` changes only by explicit command, and copying the entire ignored `demo_model/artifacts/` directory preserves models plus provenance.
+Explain that `runs/` is immutable evidence, `latest-*` is convenience, `promoted.json` changes only by explicit command, and keeping the entire versioned `demo_model/artifacts/` directory preserves models plus provenance.
 
 - [ ] **Step 2: Document the six-model matrix**
 

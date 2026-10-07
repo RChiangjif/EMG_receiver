@@ -1,0 +1,12 @@
+{
+  "exclusions.csv": "60dfa260c53cb4d8e791c942be753af5f742f6a197e868f109916b0617722afe",
+  "labels.csv": "55ea2694d5c90f1471061290b30b3c7dff9689d3c5a4b73dc084c2ec0caef407",
+  "metrics.json": "18a004f3a30a2678da2c82827cd7901cc2fdb93948ca92c2160687e1e4eda68d",
+  "models/cnn/model.npz": "4b16bab7c0c2678e01f5684f0f3fca5809c0d1c774ec83c2147884b3f59ad07d",
+  "models/cnn/parameters.json": "e0bc066b0d9b58daf1afa41b4415f54a0eb32dc1fefd485e2f20c05879f33410",
+  "models/logistic/model.npz": "08623b9c02638253b1b96a3f25c79e0f8d932a946d6f10c10118f64a94b8deb8",
+  "models/logistic/parameters.json": "ad42a8bd22be51064f076596e1ce32ccf80e28aeed280832ccfd99b69260df37",
+  "models/mlp/model.npz": "8767f83cb9fbbd5230efd07bd78fe3209edb6f83040c40698e5a9e0fbe79470c",
+  "models/mlp/parameters.json": "343a597125edc641c85fd7ce977662b6ec92bf58410aff830a40e59a67f8aa54",
+  "oof_predictions.csv": "89ff4ddad03797f33c3c694da6de66f63a7460f603a9259f356b8d0bbca2f6cb"
+}
