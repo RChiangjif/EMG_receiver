@@ -1,7 +1,7 @@
 import {
   createCategoricalTimeline,
   normalizePrediction,
-} from '/static/plugin_chart.js?v=20261006-3';
+} from '/static/plugin_chart.js?v=20261019-3';
 
 export function createVisualization({ root, plugin }) {
   const chart = createCategoricalTimeline({

@@ -119,7 +119,11 @@ class SessionManager:
             directory=session_directory,
             started_epoch_ns=started_epoch_ns,
             started_time=started_at.isoformat(timespec="milliseconds"),
-            settings=dict(settings or {}),
+            settings={
+                key: value
+                for key, value in (settings or {}).items()
+                if key != "waveform_filter"
+            },
             plugins=tuple(item[0] for item in participant_tuple),
         )
         self.active = context

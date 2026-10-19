@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>EMG Receiver</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261007-3">
+  <link rel="stylesheet" href="/static/style.css?v=20261019-5">
 </head>
 <body>
   <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard mode">
     <button id="live-tab" type="button" role="tab" aria-selected="true" aria-controls="dashboard-content" tabindex="0">LIVE</button>
     <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="dashboard-content" tabindex="-1">SESSION REVIEW</button>
+    <button id="preprocessing-tab" type="button" role="tab" aria-selected="false" aria-controls="preprocessing-page" tabindex="-1">PREPROCESSING</button>
   </nav>
   <header id="status-bar" class="status-bar" data-live-only>
     <div><span class="eyebrow">RECEIVER</span><strong>EMG / EXG CONTROL</strong></div>
@@ -68,9 +69,9 @@
     </section>
 
     <aside>
-      <section class="panel">
+      <section id="modules-panel" class="panel modules-panel">
         <div class="panel-title"><div><span class="index">02</span><h2>MODULES</h2></div></div>
-        <form id="waveform-filter-form" class="module-options" data-live-only>
+        <form id="waveform-filter-form" class="module-options">
           <div class="module-options-heading">
             <strong>DISPLAY BANDPASS</strong>
             <small id="waveform-filter-status">0.5–40 Hz · DISPLAY ONLY</small>
@@ -89,6 +90,10 @@
           <small>RAW RECORDING AND MODEL INPUT ARE UNAFFECTED</small>
         </form>
         <div id="plugins" class="plugin-list" data-live-only></div>
+        <div id="hip-angle-module" class="plugin" data-review-only>
+          <div><strong>HIP ANGLE</strong><br><small>x: TIME (S) · y: ANGLE (0–180°)</small></div>
+          <button id="hip-angle-toggle" type="button" aria-pressed="true">DISABLE</button>
+        </div>
         <div id="camera-label-module" class="plugin" data-review-only>
           <div><strong>CAMERA LABEL</strong><br><small>135° SITTING / STANDING · RISING [t−100 ms, t)</small></div>
           <button id="camera-label-toggle" type="button">DISABLE</button>
@@ -114,6 +119,66 @@
       </section>
     </aside>
   </main>
-  <script type="module" src="/static/app.js?v=20261007-17"></script>
+
+  <section id="preprocessing-page" aria-labelledby="preprocessing-tab" hidden>
+    <div class="preprocessing-layout">
+      <section class="panel preprocessing-data">
+        <div class="panel-title">
+          <div><span class="index">01</span><h1>RISE-ALIGNED DATA</h1></div>
+          <span id="preprocessing-count" class="metric">0 RISE WINDOWS</span>
+        </div>
+        <div class="aligned-legend" aria-label="Waveform legend">
+          <span data-signal="CH1">CH1</span><span data-signal="CH2">CH2</span>
+          <span data-signal="CH3">CH3</span><span data-signal="CH4">CH4</span>
+          <span data-signal="angle">HIP ANGLE (°)</span><span data-signal="rise">RISE · t = 0</span>
+        </div>
+        <p class="preprocessing-window-label">−2 → 0 → +3 S · EMG: LEFT AXIS (mV) · ANGLE: RIGHT AXIS (°)</p>
+        <div id="preprocessing-events" aria-label="Aligned rise windows"></div>
+      </section>
+
+      <section class="panel preprocessing-options">
+        <div class="panel-title"><div><span class="index">02</span><h2>PREPROCESSING &amp; PLOT</h2></div></div>
+        <form id="preprocessing-form">
+          <label class="preprocessing-field" for="preprocessing-pipeline">PREPROCESSING
+            <select id="preprocessing-pipeline">
+              <option value="raw">RAW</option>
+              <option value="display_bandpass" selected>DISPLAY BANDPASS</option>
+              <option value="model">MODEL · MEDIAN + 5–70 Hz</option>
+            </select>
+          </label>
+          <p id="preprocessing-detail" class="preprocessing-detail"></p>
+          <fieldset id="preprocessing-bandpass" class="preprocessing-bandpass" hidden>
+            <legend>BANDPASS (Hz)</legend>
+            <label for="preprocessing-low">LOW CUT<input id="preprocessing-low" type="number" min="0.1" max="124" step="0.1" value="0.5" required></label>
+            <label for="preprocessing-high">HIGH CUT<input id="preprocessing-high" type="number" min="0.2" max="124.9" step="0.1" value="40" required></label>
+          </fieldset>
+          <div class="preprocessing-source-heading">
+            <strong>SESSIONS</strong>
+            <div><button id="preprocessing-select-all" type="button">ALL</button><button id="preprocessing-select-none" type="button">NONE</button></div>
+          </div>
+          <div id="preprocessing-sessions" aria-label="Sessions to compare"></div>
+        </form>
+        <fieldset class="preprocessing-signals">
+          <legend>OVERLAY</legend>
+          <label><input type="checkbox" data-preprocessing-signal="CH1" checked>CH1</label>
+          <label><input type="checkbox" data-preprocessing-signal="CH2" checked>CH2</label>
+          <label><input type="checkbox" data-preprocessing-signal="CH3" checked>CH3</label>
+          <label><input type="checkbox" data-preprocessing-signal="CH4" checked>CH4</label>
+          <label><input type="checkbox" data-preprocessing-signal="angle" checked>HIP ANGLE</label>
+        </fieldset>
+        <label class="preprocessing-field preprocessing-range-field" for="preprocessing-y-range">EMG Y 軸範圍
+          <select id="preprocessing-y-range">
+            <option value="signal">主要波形（1–99 百分位）</option>
+            <option value="full">完整範圍（包含尖峰）</option>
+          </select>
+        </label>
+        <label class="preprocessing-scale"><input id="preprocessing-shared-scale" type="checkbox">所有圖使用相同 EMG 振幅刻度</label>
+        <p class="preprocessing-detail">各圖可用 Y ×2／×4／×8 放大；超出 Y 軸的點會標示數量。選擇完整範圍、Y ×1 可查看所有尖峰。</p>
+        <p class="preprocessing-detail">每個起立事件一張圖；紅線固定在 t = 0。髖角沿用原始姿態計算結果，不套用 EMG preprocessing。</p>
+        <p id="preprocessing-status" class="notice" role="status" aria-live="polite">SELECT DATA TO COMPARE</p>
+      </section>
+    </div>
+  </section>
+  <script type="module" src="/static/app.js?v=20261019-11"></script>
 </body>
 </html>

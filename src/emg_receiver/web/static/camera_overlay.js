@@ -88,7 +88,7 @@ export function createCameraOverlay({
         20 * ratio,
         Math.min(...points.map((point) => point.y)) - 10 * ratio,
       );
-      context.font = `700 ${14 * ratio}px ui-monospace, monospace`;
+      context.font = `700 ${21 * ratio}px ui-monospace, monospace`;
       context.lineWidth = 3 * ratio;
       context.strokeStyle = '#050607';
       context.strokeText(label, labelX, labelY);

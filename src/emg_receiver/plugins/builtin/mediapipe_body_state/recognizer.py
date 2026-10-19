@@ -54,12 +54,17 @@ def observation_from_result(
         _knee_angle(world[hip], world[knee], world[ankle])
         for hip, knee, ankle in ((23, 25, 27), (24, 26, 28))
     ) / 2
+    hip_angle = sum(
+        _knee_angle(world[shoulder], world[hip], world[knee])
+        for shoulder, hip, knee in ((11, 23, 25), (12, 24, 26))
+    ) / 2
     return BodyStateObservation(
         frame_id=timestamp_ms,
         timestamp_ns=0,
         state=body_state_from_knee_angle(knee_angle),
         pose_detected=True,
         knee_angle=knee_angle,
+        hip_angle=hip_angle,
         landmarks_xyz=tuple(
             coordinate
             for landmark in landmarks

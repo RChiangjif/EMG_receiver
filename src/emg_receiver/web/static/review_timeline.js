@@ -45,9 +45,35 @@ export function timestampForMediaTime(frames, mediaTime, durationSeconds) {
   return beforeTimestamp + (afterTimestamp - beforeTimestamp) * fraction;
 }
 
-export function modelTimelineGeometry(series, { startNs, endNs, width, height }) {
-  const span = endNs - startNs;
-  const x = (timestamp) => (Number(timestamp) - startNs) / span * width;
+export function timelineX(timestamp, { startNs, endNs, width }) {
+  return (Number(timestamp) - startNs) / (endNs - startNs) * width;
+}
+
+export function hipAngleTimelineGeometry(rows, range) {
+  const segments = [];
+  let segment = null;
+  for (const row of rows) {
+    const timestamp = Number(row.timestamp_ns);
+    if (timestamp < range.startNs || timestamp > range.endNs) continue;
+    if (row.hip_angle == null) {
+      segment = null;
+      continue;
+    }
+    if (segment === null) {
+      segment = [];
+      segments.push(segment);
+    }
+    segment.push({
+      x: timelineX(timestamp, range),
+      y: (1 - Number(row.hip_angle) / 180) * range.height,
+    });
+  }
+  return segments;
+}
+
+export function modelTimelineGeometry(series, range) {
+  const { startNs, endNs, height } = range;
+  const x = (timestamp) => timelineX(timestamp, range);
   const probabilities = [];
   (series.timestamps_ns || []).forEach((timestamp, index) => {
     if (Number(timestamp) < startNs || Number(timestamp) > endNs) return;
@@ -65,7 +91,8 @@ export function modelTimelineGeometry(series, { startNs, endNs, width, height })
   };
 }
 
-export function riseLabelGeometry(riseTimestampsNs, { startNs, endNs, width }) {
+export function riseLabelGeometry(riseTimestampsNs, range) {
+  const { startNs, endNs, width } = range;
   const span = endNs - startNs;
   const bands = [];
   const markers = [];
@@ -75,18 +102,19 @@ export function riseLabelGeometry(riseTimestampsNs, { startNs, endNs, width }) {
     const right = Math.min(endNs, timestamp);
     if (right > left) {
       bands.push({
-        x: (left - startNs) / span * width,
+        x: timelineX(left, range),
         width: (right - left) / span * width,
       });
     }
     if (timestamp >= startNs && timestamp <= endNs) {
-      markers.push((timestamp - startNs) / span * width);
+      markers.push(timelineX(timestamp, range));
     }
   }
   return { bands, markers };
 }
 
-export function categoricalTimelineGeometry(rows, { startNs, endNs, width }, labelKey) {
+export function categoricalTimelineGeometry(rows, range, labelKey) {
+  const { startNs, endNs, width } = range;
   const visible = (Array.isArray(rows) ? rows : [])
     .filter((row) => Number.isFinite(Number(row.timestamp_ns)))
     .sort((left, right) => Number(left.timestamp_ns) - Number(right.timestamp_ns));
@@ -104,7 +132,7 @@ export function categoricalTimelineGeometry(rows, { startNs, endNs, width }, lab
     if (right < startNs || left > endNs) return [];
     return [{
       label: run.label,
-      x: (left - startNs) / (endNs - startNs) * width,
+      x: timelineX(left, range),
       width: Math.max(1, (right - left) / (endNs - startNs) * width),
     }];
   });

@@ -71,6 +71,24 @@ READY = AcquisitionReadiness(protocol=True, clock=True, waveform=True)
 
 
 class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_display_filter_is_not_saved_in_recording_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SessionManager(directory)
+            settings = {
+                "device_name": "EXG_34DA4082",
+                "waveform_filter": {"low_hz": 20.0, "high_hz": 100.0},
+            }
+            session = await manager.start(READY, settings=settings)
+            self.assertEqual(session.settings, {"device_name": "EXG_34DA4082"})
+            self.assertIn("waveform_filter", settings)
+            recording = json.loads((session.directory / "session.json").read_text())
+            self.assertEqual(recording["settings"], session.settings)
+            await manager.stop(
+                clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
+            )
+            completed = json.loads((session.directory / "session.json").read_text())
+            self.assertEqual(completed["settings"], {"device_name": "EXG_34DA4082"})
+
     async def test_plugins_are_armed_before_shared_recording_window_opens(self):
         with tempfile.TemporaryDirectory() as directory:
             plugin = FakeRecordingPlugin()

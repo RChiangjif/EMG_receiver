@@ -3,7 +3,7 @@ import {
   correctedPlaybackRate,
   mediaTimeForTimestamp,
   timestampForMediaTime,
-} from './review_timeline.js?v=20261007-3';
+} from './review_timeline.js?v=20261019-2';
 
 const reviewWaveformStores = new WeakMap();
 
@@ -74,6 +74,7 @@ export class ReviewController {
     this.session = null;
     this.sessionKey = null;
     this.playheadNs = null;
+    this.pendingSeekNs = null;
     this.enabledModels = new Set();
     this.pendingModels = new Map();
     this.replayCache = new Map();
@@ -82,6 +83,7 @@ export class ReviewController {
     this.modelsLoaded = false;
     this.autoplayed = false;
     this.selectionVersion = 0;
+    this.waveformVersion = 0;
     this.activationVersion = 0;
     this.playbackFrameId = null;
     this._playbackTick = this._playbackTick.bind(this);
@@ -103,8 +105,8 @@ export class ReviewController {
     return this.sessions;
   }
 
-  async activate(mode) {
-    if (!['live', 'review'].includes(mode)) throw new Error(`unknown dashboard mode: ${mode}`);
+  async activate(mode, { sessionKey = null, timestampNs = null } = {}) {
+    if (!['live', 'review', 'preprocessing'].includes(mode)) throw new Error(`unknown dashboard mode: ${mode}`);
     const activationVersion = ++this.activationVersion;
     if (mode === 'review') {
       this.mode = mode;
@@ -113,8 +115,12 @@ export class ReviewController {
       if (activationVersion !== this.activationVersion) return;
       await this.refreshSessions();
       if (activationVersion !== this.activationVersion) return;
-      if (!this.session && this.sessions.length) {
+      if (sessionKey !== null) {
+        await this.selectSession(sessionKey, false, timestampNs);
+      } else if (!this.session && this.sessions.length) {
         await this.selectSession(this.sessions[0].session_key, true);
+      } else if (this.session) {
+        await this.refreshWaveform();
       }
     } else {
       if (this.mode === 'review') {
@@ -127,13 +133,14 @@ export class ReviewController {
     }
   }
 
-  async selectSession(sessionKey, autoplay = false) {
+  async selectSession(sessionKey, autoplay = false, timestampNs = null) {
     const version = ++this.selectionVersion;
     this.stopPlaybackSync();
     this.video?.pause();
     this.sessionKey = sessionKey;
     this.session = null;
     this.playheadNs = null;
+    this.pendingSeekNs = timestampNs === null ? null : Number(timestampNs);
     if (this.video) {
       this.video.muted = true;
       this.video.src = this.videoUrl(sessionKey);
@@ -144,11 +151,11 @@ export class ReviewController {
     if (version !== this.selectionVersion) return null;
     this.session = loaded;
     const frames = this.session.camera_frames || [];
-    this.playheadNs = frames.length
+    this.playheadNs = this.pendingSeekNs ?? (frames.length
       ? Number(frames[0].timestamp_ns)
-      : Number(this.session.started_epoch_ns || 0);
-    if (this.video?.readyState >= 1) this.videoMetadataReady();
+      : Number(this.session.started_epoch_ns || 0));
     this.onSession(this.session);
+    if (this.video?.readyState >= 1) this.videoMetadataReady();
     this.onPlayhead(this.playheadNs, this.session);
     if (autoplay && this.mode === 'review' && !this.autoplayed && this.video) {
       this.autoplayed = true;
@@ -170,10 +177,30 @@ export class ReviewController {
       this.session.camera_frames,
       this.video.duration,
     );
+    if (this.pendingSeekNs !== null) {
+      const timestampNs = this.pendingSeekNs;
+      this.pendingSeekNs = null;
+      void this.seek(timestampNs);
+    }
+  }
+
+  async refreshWaveform() {
+    if (!this.session || this.mode !== 'review') return;
+    const selectionVersion = this.selectionVersion;
+    const waveformVersion = ++this.waveformVersion;
+    const loaded = await this.api(`/review/sessions/${encodeURIComponent(this.sessionKey)}`);
+    if (
+      selectionVersion !== this.selectionVersion
+      || waveformVersion !== this.waveformVersion
+      || this.mode !== 'review'
+    ) return;
+    this.session = loaded;
+    this.onSession(this.session);
+    this.onPlayhead(this.playheadNs, this.session);
   }
 
   syncFromVideo() {
-    if (this.mode !== 'review' || !this.video || !this.session) return;
+    if (this.mode !== 'review' || !this.video || !this.session || this.pendingSeekNs !== null) return;
     const timestamp = timestampForMediaTime(
       this.session.camera_frames,
       this.video.currentTime,

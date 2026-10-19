@@ -8,6 +8,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
+import numpy as np
 from fastapi.testclient import TestClient
 from imageio_ffmpeg import get_ffmpeg_exe
 
@@ -35,6 +36,10 @@ class _Waveform:
     apply_filter = True
     filter_low_hz = 5.0
     filter_high_hz = 40.0
+
+    def set_filter_range(self, low_hz, high_hz):
+        self.filter_low_hz = float(low_hz)
+        self.filter_high_hz = float(high_hz)
 
     def metadata(self):
         return {}
@@ -173,6 +178,34 @@ def test_review_rejects_parent_keys_and_external_session_or_file_symlinks(tmp_pa
             raise AssertionError(f"unsafe key accepted: {key}")
 
 
+def test_review_refilters_raw_with_current_display_settings_without_changing_session(tmp_path):
+    session = _write_session(tmp_path, "demo", "completed", 1_000_000_000)
+    samples_path = session / "exg/samples.csv"
+    with samples_path.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(("timestamp_ns", "sensor_tick", "counter", "CH1", "CH2", "CH3", "CH4"))
+        for index in range(1000):
+            value = np.sin(2 * np.pi * 10 * index / 250) + np.sin(2 * np.pi * 60 * index / 250)
+            writer.writerow((1_000_000_000 + index * 4_000_000, index, index % 250 + 1, *([value] * 4)))
+    originals = {path: path.read_bytes() for path in (samples_path, session / "session.json")}
+
+    with _client(tmp_path) as client:
+        before = client.get("/api/v1/review/sessions/demo").json()
+        response = client.patch("/api/v1/settings", json={
+            "waveform_filter": {"low_hz": 20, "high_hz": 100},
+        })
+        assert response.status_code == 200
+        after = client.get("/api/v1/review/sessions/demo").json()
+
+    assert before["display_filter"] == {"low_hz": 5.0, "high_hz": 40.0}
+    assert after["display_filter"] == {"low_hz": 20.0, "high_hz": 100.0}
+    before_display = np.array([row["display_CH1"] for row in before["exg"]])
+    after_display = np.array([row["display_CH1"] for row in after["exg"]])
+    assert np.sqrt(np.mean((before_display - after_display) ** 2)) > 0.5
+    assert [row["CH1"] for row in before["exg"]] == [row["CH1"] for row in after["exg"]]
+    assert all(path.read_bytes() == content for path, content in originals.items())
+
+
 def test_review_catalog_skips_malformed_manifests_without_hiding_valid_sessions(tmp_path):
     _write_session(tmp_path, "valid", "completed", 10)
     malformed = _write_session(tmp_path, "list-json", "completed", 20)
@@ -189,9 +222,9 @@ def test_review_session_route_offloads_blocking_load_and_json_encoding(tmp_path,
     _write_session(tmp_path, "slow", "completed", 10)
     original = ReviewService.load_session
 
-    def slow_load(self, key):
+    def slow_load(self, key, **filter_settings):
         time.sleep(0.12)
-        payload = original(self, key)
+        payload = original(self, key, **filter_settings)
         payload["padding"] = ["x" * 1000] * 5000
         return payload
 

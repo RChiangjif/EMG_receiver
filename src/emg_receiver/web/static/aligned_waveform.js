@@ -1,0 +1,154 @@
+export const SIGNAL_COLORS = {
+  CH1: '#52d4a2', CH2: '#65b5ff', CH3: '#ffc857', CH4: '#c497ff',
+  angle: '#f0f3f5', rise: '#ff5c5c',
+};
+export const EXG_CHANNELS = ['CH1', 'CH2', 'CH3', 'CH4'];
+
+function finite(value) {
+  return value !== null && Number.isFinite(value);
+}
+
+function quantile(sorted, fraction) {
+  const position = (sorted.length - 1) * fraction;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower);
+}
+
+export function amplitudeRange(windows, channels = EXG_CHANNELS, coverage = 1) {
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  const values = [];
+  for (const window of windows) {
+    for (const channel of channels) {
+      for (const value of window.channels[channel] || []) {
+        if (!finite(value)) continue;
+        minimum = Math.min(minimum, value);
+        maximum = Math.max(maximum, value);
+        if (coverage < 1) values.push(value);
+      }
+    }
+  }
+  if (!Number.isFinite(minimum)) return [-1, 1];
+  if (coverage < 1) {
+    values.sort((left, right) => left - right);
+    const tail = (1 - coverage) / 2;
+    minimum = quantile(values, tail);
+    maximum = quantile(values, 1 - tail);
+  }
+  const padding = (maximum - minimum) * 0.05 || Math.abs(maximum) * 0.05 || 0.001;
+  return [minimum - padding, maximum + padding];
+}
+
+export function zoomAmplitudeRange(range, factor) {
+  const center = (range[0] + range[1]) / 2;
+  const halfSpan = (range[1] - range[0]) / (2 * factor);
+  return [center - halfSpan, center + halfSpan];
+}
+
+export function clippedSampleCount(window, channels, range) {
+  let count = 0;
+  for (const channel of channels) {
+    for (const value of window.channels[channel] || []) {
+      if (finite(value) && (value < range[0] || value > range[1])) count += 1;
+    }
+  }
+  return count;
+}
+
+export function alignedGeometry(width, height, range) {
+  const left = 62;
+  const right = width - 42;
+  const top = 20;
+  const bottom = height - 30;
+  return {
+    left, right, top, bottom,
+    x: (seconds) => left + (seconds + 2) / 5 * (right - left),
+    y: (value) => bottom - (value - range[0]) / (range[1] - range[0]) * (bottom - top),
+    angleY: (degrees) => bottom - degrees / 180 * (bottom - top),
+  };
+}
+
+function trace(context, times, values, x, y) {
+  context.beginPath();
+  let connected = false;
+  for (let index = 0; index < times.length; index += 1) {
+    if (!finite(values[index])) {
+      connected = false;
+      continue;
+    }
+    if (connected) context.lineTo(x(times[index]), y(values[index]));
+    else context.moveTo(x(times[index]), y(values[index]));
+    connected = true;
+  }
+  context.stroke();
+}
+
+function amplitudeLabel(value) {
+  const magnitude = Math.abs(value);
+  return magnitude && (magnitude < 0.001 || magnitude >= 10_000)
+    ? value.toExponential(1) : Number(value.toPrecision(4)).toString();
+}
+
+export function drawAlignedWaveform(canvas, window, {
+  range = amplitudeRange([window]),
+  channels = EXG_CHANNELS,
+  showAngle = true,
+  pixelRatio = globalThis.devicePixelRatio || 1,
+} = {}) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  canvas.width = Math.round(width * pixelRatio);
+  canvas.height = Math.round(height * pixelRatio);
+  const context = canvas.getContext('2d');
+  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  context.fillStyle = '#07090b';
+  context.fillRect(0, 0, width, height);
+  const geometry = alignedGeometry(width, height, range);
+  const { left, right, top, bottom, x, y, angleY } = geometry;
+  context.font = '10px ui-monospace, monospace';
+  context.lineWidth = 1;
+  context.textBaseline = 'middle';
+  for (let index = 0; index <= 4; index += 1) {
+    const value = range[0] + (range[1] - range[0]) * index / 4;
+    context.strokeStyle = '#20272e';
+    context.beginPath(); context.moveTo(left, y(value)); context.lineTo(right, y(value)); context.stroke();
+    context.fillStyle = '#8d98a3';
+    context.textAlign = 'right';
+    context.fillText(amplitudeLabel(value * 1000), left - 7, y(value));
+  }
+  for (let second = -2; second <= 3; second += 1) {
+    context.strokeStyle = '#20272e';
+    context.beginPath(); context.moveTo(x(second), top); context.lineTo(x(second), bottom); context.stroke();
+    context.fillStyle = second === 0 ? SIGNAL_COLORS.rise : '#8d98a3';
+    context.textAlign = 'center';
+    context.fillText(second === 0 ? 't = 0' : `${second > 0 ? '+' : ''}${second} s`, x(second), bottom + 16);
+  }
+  context.fillStyle = '#8d98a3';
+  context.textAlign = 'left';
+  context.fillText('mV', left, 9);
+  if (showAngle) {
+    context.fillText('°', right + 7, 9);
+    for (const angle of [0, 90, 180]) context.fillText(String(angle), right + 7, angleY(angle));
+  }
+
+  context.save();
+  context.beginPath(); context.rect(left, top, right - left, bottom - top); context.clip();
+  for (const channel of channels) {
+    context.strokeStyle = SIGNAL_COLORS[channel];
+    context.lineWidth = 1;
+    trace(context, window.time_s, window.channels[channel], x, y);
+  }
+  if (showAngle) {
+    context.strokeStyle = SIGNAL_COLORS.angle;
+    context.lineWidth = 1.8;
+    context.setLineDash([5, 3]);
+    trace(context, window.hip_time_s, window.hip_angle, x, angleY);
+    context.setLineDash([]);
+  }
+  context.strokeStyle = SIGNAL_COLORS.rise;
+  context.lineWidth = 1.5;
+  context.beginPath(); context.moveTo(x(0), top); context.lineTo(x(0), bottom); context.stroke();
+  context.restore();
+}

@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from emg_receiver.config import validate_settings
+from emg_receiver.preprocessing_view import PreprocessingViewService
 from emg_receiver.review import ReviewService
 from emg_receiver.review_models import ReviewModelService
 from emg_receiver.web.waveform_stream import LiveWaveformEncoder
@@ -198,6 +199,7 @@ class LoopbackGuardMiddleware:
 def create_app(services: RuntimeServices) -> FastAPI:
     static_directory = Path(__file__).with_name("web") / "static"
     review = ReviewService(services.sessions.sessions_root)
+    preprocessing = PreprocessingViewService(review)
     artifacts_root = services.model_artifacts_root or (
         Path(__file__).resolve().parents[2] / "demo_model" / "artifacts"
     )
@@ -258,10 +260,38 @@ def create_app(services: RuntimeServices) -> FastAPI:
     async def review_sessions():
         return review.list_sessions()
 
+    @app.get("/api/v1/preprocessing/sessions")
+    async def preprocessing_sessions():
+        return await asyncio.to_thread(preprocessing.list_sessions)
+
+    @app.get("/api/v1/preprocessing/sessions/{session_key}")
+    async def preprocessing_session(
+        session_key: str,
+        pipeline: Literal["raw", "display_bandpass", "model"] = "raw",
+        low_hz: float = 0.5,
+        high_hz: float = 40.0,
+    ):
+        try:
+            payload = await asyncio.to_thread(
+                preprocessing.load_session, session_key,
+                pipeline=pipeline, low_hz=low_hz, high_hz=high_hz,
+            )
+            content = await asyncio.to_thread(json.dumps, payload, separators=(",", ":"), allow_nan=False)
+            return Response(content=content, media_type="application/json")
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="preprocessing session not found") from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     @app.get("/api/v1/review/sessions/{session_key}")
     async def review_session(session_key: str):
         try:
-            payload = await asyncio.to_thread(review.load_session, session_key)
+            payload = await asyncio.to_thread(
+                review.load_session,
+                session_key,
+                low_hz=services.waveform.filter_low_hz,
+                high_hz=services.waveform.filter_high_hz,
+            )
             content = await asyncio.to_thread(
                 json.dumps, payload, separators=(",", ":"),
             )

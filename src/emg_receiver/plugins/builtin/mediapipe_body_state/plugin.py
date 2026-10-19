@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from emg_receiver.plugins.base import PluginContext
+from emg_receiver.recording.sit_to_stand import (
+    SitToStandDetector,
+    write_rise_timestamps_csv,
+)
 
 
 LANDMARK_COMPONENTS = ("x", "y", "z", "visibility", "presence")
@@ -32,6 +36,7 @@ class BodyStateObservation:
     landmarks_xyz: tuple[float, ...] = ()
     pose_landmarks: tuple[float, ...] = ()
     pose_world_landmarks: tuple[float, ...] = ()
+    hip_angle: float | None = None
 
     def as_payload(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -55,6 +60,8 @@ class MediaPipeBodyStatePlugin:
         self._summary_temp: Path | None = None
         self._sit_to_stand_count = 0
         self._previous_recorded_state: str | None = None
+        self._rise_detector = SitToStandDetector()
+        self._rise_timestamps_ns: list[int] = []
         self._started_perf_ns: int | None = None
         self._recording_session = None
         self._active_frame = None
@@ -96,6 +103,8 @@ class MediaPipeBodyStatePlugin:
         self._summary_temp = directory / "summary.json.tmp"
         self._sit_to_stand_count = 0
         self._previous_recorded_state = None
+        self._rise_detector = SitToStandDetector()
+        self._rise_timestamps_ns.clear()
         self._output_file = self._output_temp.open("w", newline="", encoding="utf-8")
         self._writer = csv.writer(self._output_file)
         self._recording_session = session
@@ -135,6 +144,10 @@ class MediaPipeBodyStatePlugin:
             )
             output.write("\n")
         os.replace(self._summary_temp, self._summary_temp.with_name("summary.json"))
+        write_rise_timestamps_csv(
+            Path(self._recording_session.directory) / "sit_to_stand.csv",
+            self._rise_timestamps_ns,
+        )
         self._output_file = None
         self._writer = None
         self._output_temp = None
@@ -196,12 +209,20 @@ class MediaPipeBodyStatePlugin:
             landmarks_xyz=raw_observation.landmarks_xyz,
             pose_landmarks=raw_observation.pose_landmarks,
             pose_world_landmarks=raw_observation.pose_world_landmarks,
+            hip_angle=raw_observation.hip_angle,
         )
         self._context.publish(
             "plugin.result.mediapipe_body_state",
             observation.as_payload(),
         )
         if self._writer is not None and self._frame_is_in_recording(frame):
+            onset_ns = self._rise_detector.observe(
+                observation.timestamp_ns,
+                observation.state,
+                observation.hip_angle,
+            )
+            if onset_ns is not None:
+                self._rise_timestamps_ns.append(onset_ns)
             if (
                 self._previous_recorded_state == "SITTING"
                 and observation.state == "STANDING"

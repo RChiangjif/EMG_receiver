@@ -98,6 +98,207 @@ test('five-second seek uses recording timestamps and preserves paused state', as
   assert.equal(video.playCalls, 0);
 });
 
+test('a rise opens its own session paused at the camera-aligned timestamp', async () => {
+  const video = fakeVideo();
+  video.readyState = 1;
+  const calls = [];
+  const selected = {
+    ...session, session_key: 'older(walking)',
+    camera_frames: [
+      { timestamp_ns: 1_000_000_000 },
+      { timestamp_ns: 3_000_000_000 },
+      { timestamp_ns: 11_000_000_000 },
+    ],
+  };
+  const controller = new ReviewController({
+    api: async (path) => {
+      calls.push(path);
+      if (path === '/review/models') return [];
+      if (path === '/review/sessions') return [{ session_key: 'newest' }, { session_key: selected.session_key }];
+      return selected;
+    },
+    video,
+  });
+  await controller.activate('preprocessing');
+
+  await controller.activate('review', { sessionKey: selected.session_key, timestampNs: '3000000000' });
+
+  assert.equal(controller.mode, 'review');
+  assert.equal(controller.sessionKey, 'older(walking)');
+  assert.equal(controller.playheadNs, 3_000_000_000);
+  assert.equal(video.currentTime, 5);
+  assert.equal(video.paused, true);
+  assert.equal(video.playCalls, 0);
+  assert.deepEqual(calls, ['/review/models', '/review/sessions', '/review/sessions/older(walking)']);
+});
+
+test('a rise keeps its timestamp until video metadata is available', async () => {
+  const video = fakeVideo();
+  video.readyState = 0;
+  video.duration = Number.NaN;
+  const controller = new ReviewController({
+    api: async (path) => {
+      if (path === '/review/models') return [];
+      if (path === '/review/sessions') return [{ session_key: session.session_key }];
+      return session;
+    },
+    video,
+  });
+  await controller.activate('review', { sessionKey: session.session_key, timestampNs: 6_000_000_000 });
+  controller.syncFromVideo();
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(video.currentTime, 0);
+
+  video.readyState = 1;
+  video.duration = 8;
+  controller.videoMetadataReady();
+  controller.syncFromVideo();
+
+  assert.equal(controller.pendingSeekNs, null);
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(video.currentTime, 4);
+  assert.equal(video.playbackRate, 0.8);
+  assert.equal(video.paused, true);
+});
+
+test('a rise is positioned before an enabled model replay finishes', async () => {
+  const video = fakeVideo();
+  video.readyState = 1;
+  let finishReplay;
+  let replayRequested;
+  const requested = new Promise((resolve) => { replayRequested = resolve; });
+  const replay = new Promise((resolve) => { finishReplay = resolve; });
+  const controller = new ReviewController({
+    api: async (path) => {
+      if (path === '/review/models') return [{ model_id: 'model-a', enabled: true }];
+      if (path === '/review/sessions') return [{ session_key: session.session_key }];
+      if (path.includes('/models/')) { replayRequested(); return replay; }
+      return session;
+    },
+    video,
+  });
+  const opening = controller.activate('review', { sessionKey: session.session_key, timestampNs: 6_000_000_000 });
+  await requested;
+
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(video.currentTime, 5);
+  assert.equal(video.paused, true);
+  finishReplay({ timestamps_ns: [] });
+  await opening;
+});
+
+test('entering preprocessing pauses Review without mutating live acquisition or losing selection', async () => {
+  const calls = [];
+  const video = fakeVideo();
+  const controller = new ReviewController({ api: async (path) => { calls.push(path); return []; }, video });
+  controller.mode = 'review';
+  controller.session = session;
+  controller.sessionKey = session.session_key;
+  controller.playheadNs = 6_000_000_000;
+  await video.play();
+
+  await controller.activate('preprocessing');
+
+  assert.equal(controller.mode, 'preprocessing');
+  assert.equal(video.paused, true);
+  assert.equal(controller.session, session);
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.deepEqual(calls, []);
+});
+
+test('display filter refresh replaces waveform data while preserving playback and model replay', async () => {
+  const video = fakeVideo();
+  const calls = [];
+  const draws = [];
+  const original = {
+    ...session,
+    exg: [{ timestamp_ns: 1_000_000_000, CH1: 1, display_CH1: 0.1 }],
+  };
+  const filtered = {
+    ...original,
+    display_filter: { low_hz: 20, high_hz: 100 },
+    exg: [{ timestamp_ns: 1_000_000_000, CH1: 1, display_CH1: 0.5 }],
+  };
+  const controller = new ReviewController({
+    api: async (path) => { calls.push(path); return filtered; },
+    video,
+    onSession: (selected) => draws.push(selected.display_filter),
+    onPlayhead: (timestamp) => draws.push(timestamp),
+  });
+  controller.mode = 'review';
+  controller.session = original;
+  controller.sessionKey = session.session_key;
+  controller.playheadNs = 6_000_000_000;
+  controller.replayCache.set(`${session.session_key}\0model-a`, { model_id: 'model-a' });
+  const oldStore = createReviewWaveformStore(original);
+  video.src = 'current-video';
+  video.currentTime = 5;
+
+  await controller.refreshWaveform();
+
+  assert.equal(video.src, 'current-video');
+  assert.equal(video.currentTime, 5);
+  assert.equal(video.paused, true);
+  assert.equal(video.playCalls, 0);
+  assert.equal(video.pauseCalls, 0);
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.deepEqual(controller.replayFor('model-a'), { model_id: 'model-a' });
+  assert.notEqual(createReviewWaveformStore(controller.session), oldStore);
+  assert.equal(createReviewWaveformStore(controller.session).exgRings.get(0).at(0), 0.5);
+  assert.deepEqual(draws, [{ low_hz: 20, high_hz: 100 }, 6_000_000_000]);
+  assert.deepEqual(calls, ['/review/sessions/latest(walking)']);
+
+  await video.play();
+  await controller.refreshWaveform();
+  assert.equal(video.paused, false);
+  assert.equal(video.playCalls, 1);
+  assert.equal(video.pauseCalls, 0);
+});
+
+test('returning from Live reloads the current display filter and keeps review position', async () => {
+  const video = fakeVideo();
+  let filter = { low_hz: 5, high_hz: 40 };
+  const controller = new ReviewController({
+    api: async (path) => {
+      if (path === '/review/models') return [];
+      if (path === '/review/sessions') return [{ session_key: session.session_key }];
+      return { ...session, display_filter: filter };
+    },
+    video,
+  });
+  await controller.activate('review');
+  video.currentTime = 5;
+  controller.setPlayhead(6_000_000_000);
+  await controller.activate('live');
+  filter = { low_hz: 20, high_hz: 100 };
+
+  await controller.activate('review');
+
+  assert.deepEqual(controller.session.display_filter, filter);
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(video.currentTime, 5);
+  assert.equal(video.playCalls, 1);
+  assert.equal(video.paused, true);
+});
+
+test('an older filter response cannot replace the latest waveform', async () => {
+  const pending = [];
+  const controller = new ReviewController({
+    api: () => new Promise((resolve) => pending.push(resolve)), video: fakeVideo(),
+  });
+  controller.mode = 'review';
+  controller.session = session;
+  controller.sessionKey = session.session_key;
+  const first = controller.refreshWaveform();
+  const second = controller.refreshWaveform();
+  pending[1]({ ...session, display_filter: { low_hz: 20, high_hz: 100 } });
+  await second;
+  pending[0]({ ...session, display_filter: { low_hz: 5, high_hz: 40 } });
+  await first;
+
+  assert.deepEqual(controller.session.display_filter, { low_hz: 20, high_hz: 100 });
+});
+
 test('multiple registry models enable independently and replay is cached', async () => {
   const calls = [];
   const api = async (path, options = {}) => {

@@ -56,6 +56,10 @@ make run
 `System Settings → Privacy & Security → Bluetooth / Camera` 開啟終端機或 Python
 啟動器的權限。
 
+macOS 固定使用 Mac 內建鏡頭，即使設定檔曾保存數字 source，也會重新對應內建
+鏡頭的 OpenCV 編號。找不到或無法開啟內建鏡頭時，不會改用 iPhone 接續互通相機
+或其他自動選取來源。WSL2 仍使用設定的 `/dev/video0` 等裝置路徑。
+
 WSL2 若不需要監看檔案，先 attach 裝置再啟動穩定模式：
 
 ```bash
@@ -119,10 +123,30 @@ camera MP4 的 `completed`／`interrupted` session，保留實際目錄名稱（
 session 與播放位置。
 
 Review 的進度條與 ±5 秒控制使用 `frames.csv` 的真實 `timestamp_ns`，不是假設固定
-video FPS；seek 會先找最近 camera frame，再換算 MP4 media time。CH1–CH4 會套用該
-session 保存的 display bandpass 設定，ACC 因未錄製所以不顯示。Camera、EXG、保存的
+video FPS；seek 會先找最近 camera frame，再換算 MP4 media time。CH1–CH4 從 raw data
+套用目前的 display bandpass；Live 與 Review 共用可調整的顯示 filter，設定不寫入
+session，調整後 Review 會重新濾波並保留播放位置。ACC 因未錄製所以不顯示。Camera、EXG、保存的
 MediaPipe landmarks、135° Body State、既有 module CSV 與模型結果都以同一 playhead
-顯示在 `-2.5～+2.5 s`。
+顯示在同一個 5 秒視窗，時間軸由左至右為 `-2.5 → 0 → +2.5 s`，中央為目前播放
+時間；播放時波形由右往左通過 0 秒。
+
+Live 與 Review 都提供 `Hip Angle` module，用 x-y 曲線顯示髖關節角度：x 為時間
+（秒），y 為角度（0–180°）。沿用既有 `hip_angle` 定義，取左右兩側 3D world pose
+的「肩膀－髖－膝」夾角平均，站直約 180°、彎曲成直角約 90°。Live 啟用時自動共用
+Body State 與 Camera；Review 直接使用已保存的姿態資料，可獨立開關，不需重錄。
+
+第三個 `PREPROCESSING` 分頁用來比較每次起立的波形。左半邊依
+`sit_to_stand.csv` 的時間點對齊到 t = 0，每個事件只用一張圖顯示 −2 到 +3 秒的
+CH1–CH4、髖角與起立紅線；EMG 使用左側 mV 軸，髖角使用右側 0–180° 軸。
+右半邊可選取多筆 session、切換 Raw／顯示用 bandpass／既有模型的
+5 秒 trailing median + 5–70 Hz preprocessing，並切換顯示通道與共用振幅刻度。
+預設不選取 session；顯示流程預設使用目前 Live 的 bandpass 參數，各圖分別自動縮放。
+勾選／取消 session、切換流程或修改 bandpass 參數後自動更新波形。
+原始電壓保留 V 值，圖上刻度換算成 mV。
+Y 軸預設依主要波形的 1–99 百分位縮放，避免少數尖峰壓扁其他變化；可切回完整範圍。
+每張圖另有 Y ×1／×2／×4／×8 放大選項，超出顯示範圍的點會標示數量；資料不被裁切。
+每張 rise 圖的「在 Review 查看」按鈕可直接切換到對應 session，並暫停在該次起立時間點。
+所有流程先處理完整 session 再切視窗，保留既有濾波歷史；本頁只讀資料。
 
 `02 MODULES` 也會列出 `demo_model/artifacts/runs/*/models/*/model.npz` 中 checksum 驗證成功的
 registry artifacts。model ID 為 `<run-id>--<architecture>`，所以 0.5 秒與 1.0 秒的
@@ -206,6 +230,7 @@ on_session_stop(session)
 sessions/<session-id>/
 ├── session.json
 ├── events.ndjson
+├── sit_to_stand.csv
 ├── exg/
 │   ├── samples.csv
 │   └── time_sync.json
@@ -235,6 +260,11 @@ index 0–32 的完整 normalized pose 與 world pose raw data。每個 landmark
 `world_32_presence`），不是 JSON；狀態、膝角與其他衍生 feature 不寫入 CSV，供後續
 data preprocessing 自行計算。`summary.json` 的 `sit_to_stand_count` 記錄錄製範圍內
 `SITTING` 轉為 `STANDING` 的次數，方便快速估計該筆資料量。
+
+錄製 Body State 時，session 根目錄另存 `sit_to_stand.csv`，每列的 `timestamp_ns`
+是一次起立瞬間的 Unix nanosecond。每次 `SITTING` → `STANDING` 切換時，在切換點
+往前 0.7 秒（包含兩端）的錄製姿態中找出最小髖關節夾角，取該幀的時間；同角度時
+取最早一幀。沒有起立事件時只保留欄位名稱。
 
 ## 驗證
 

@@ -174,9 +174,11 @@ export function createCategoricalTimeline({
       context.stroke();
     }
     context.fillStyle = '#8d98a3';
-    context.font = `${10 * ratio}px ui-monospace, monospace`;
+    context.font = `${15 * ratio}px ui-monospace, monospace`;
     context.fillText(Number.isFinite(reviewPlayheadMs) ? '-2.5 S' : '-5 S', left, height - 7 * ratio);
-    context.fillText(Number.isFinite(reviewPlayheadMs) ? '+2.5 S' : 'NOW', right - 30 * ratio, height - 7 * ratio);
+    context.textAlign = 'right';
+    context.fillText(Number.isFinite(reviewPlayheadMs) ? '+2.5 S' : 'NOW', right, height - 7 * ratio);
+    context.textAlign = 'left';
   }
 
   function animate() {

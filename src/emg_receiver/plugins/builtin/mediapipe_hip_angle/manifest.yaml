@@ -1,0 +1,8 @@
+id: mediapipe_hip_angle
+name: Hip Angle
+version: 1.0.0
+dependencies: [mediapipe_body_state]
+consumes: [plugin.result.mediapipe_body_state]
+produces: [plugin.result.mediapipe_hip_angle]
+frontend_module: frontend.js
+supports_recording: false

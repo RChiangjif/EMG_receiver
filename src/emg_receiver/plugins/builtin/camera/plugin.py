@@ -31,9 +31,16 @@ def macos_camera_names() -> tuple[str, ...]:
             bundle_path="/System/Library/Frameworks/AVFoundation.framework",
         )
         capture_device = objc.lookUpClass("AVCaptureDevice")
+        # OpenCV combines video/muxed devices, then sorts by uniqueID before
+        # selecting the capture index (cap_avfoundation_mac.mm).
+        devices = [
+            *capture_device.devicesWithMediaType_("vide"),
+            *capture_device.devicesWithMediaType_("muxx"),
+        ]
+        devices.sort(key=lambda device: str(device.uniqueID()))
         return tuple(
             str(device.localizedName())
-            for device in capture_device.devicesWithMediaType_("vide")
+            for device in devices
         )
     except Exception as error:
         raise RuntimeError(
@@ -47,11 +54,14 @@ def resolve_camera_source(
     system: str | None = None,
     macos_devices: tuple[str, ...] | None = None,
 ):
+    system = system or platform.system()
+    if system == "Darwin":
+        source = MAC_BUILTIN_CAMERA_SOURCE
     if isinstance(source, str) and source.isdigit():
         return int(source)
     if source != MAC_BUILTIN_CAMERA_SOURCE:
         return source
-    if (system or platform.system()) != "Darwin":
+    if system != "Darwin":
         raise RuntimeError("mac_builtin camera source is only available on macOS")
     names = macos_devices if macos_devices is not None else macos_camera_names()
     excluded = ("iphone", "ipad", "continuity", "接續互通", "連續互通")
@@ -69,9 +79,9 @@ def resolve_camera_source(
     )
 
 
-def open_camera_capture(source, capture_factory, *, preferred_backend):
+def open_camera_capture(source, capture_factory, *, preferred_backend, allow_fallback=True):
     capture = capture_factory(source, preferred_backend)
-    if capture.isOpened():
+    if capture.isOpened() or not allow_fallback:
         return capture
     capture.release()
     return capture_factory(source)
@@ -143,6 +153,7 @@ class CameraPlugin:
             source,
             self._capture_factory,
             preferred_backend=preferred_backend,
+            allow_fallback=platform.system() != "Darwin",
         )
         if not self._capture.isOpened():
             self._capture.release()

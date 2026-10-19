@@ -204,6 +204,14 @@ def exg_batch(first_counter: int, count: int, first_tick: int) -> ExgBatch:
 
 
 class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        cameras = patch(
+            "emg_receiver.plugins.builtin.camera.plugin.macos_camera_names",
+            return_value=("FaceTime HD Camera",),
+        )
+        cameras.start()
+        self.addCleanup(cameras.stop)
+
     async def test_builtin_manifests_express_camera_dependency(self):
         root = Path(__file__).resolve().parents[2] / "src/emg_receiver/plugins/builtin"
         manager = PluginManager(root, EventBus())
@@ -217,9 +225,12 @@ class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
                 "mediapipe_body_state",
                 "mediapipe_gesture",
                 "emg_hand_state",
+                "mediapipe_hip_angle",
             },
         )
         self.assertEqual(manifests["mediapipe_gesture"].dependencies, ("camera",))
+        self.assertEqual(manifests["mediapipe_hip_angle"].dependencies, ("mediapipe_body_state",))
+        self.assertFalse(manifests["mediapipe_hip_angle"].supports_recording)
         self.assertEqual(
             manifests["mediapipe_body_state"].dependencies,
             ("camera",),

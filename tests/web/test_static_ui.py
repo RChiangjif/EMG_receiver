@@ -33,6 +33,54 @@ class IdCollector(HTMLParser):
 
 
 class StaticUiTests(unittest.TestCase):
+    def test_hip_angle_module_serves_chart_and_releases_shared_pose_and_camera_on_shutdown(self):
+        import tempfile
+        from types import SimpleNamespace
+
+        from emg_receiver.plugins.manager import PluginManager
+
+        stopped = []
+
+        class FakeDependency:
+            def __init__(self, plugin_id):
+                self.plugin_id = plugin_id
+
+            async def start(self, _context):
+                pass
+
+            async def stop(self):
+                stopped.append(self.plugin_id)
+
+        root = Path(__file__).resolve().parents[2] / "src/emg_receiver/plugins/builtin"
+        bus = EventBus()
+        manager = PluginManager(root, bus)
+        manager.discover()
+        load_module = manager._load_module
+        manager._load_module = lambda manifest: (
+            load_module(manifest) if manifest.id == "mediapipe_hip_angle"
+            else SimpleNamespace(create_plugin=lambda: FakeDependency(manifest.id))
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            services = RuntimeServices(
+                bus=bus, receiver=FakeReceiver(), waveform=FakeWaveform(), plugins=manager,
+                sessions=FakeSessions(directory), settings={}, auto_plugins=(),
+            )
+            with TestClient(create_app(services)) as client:
+                response = client.put("/api/v1/plugins/mediapipe_hip_angle/state", json={"enabled": True})
+                self.assertEqual(response.status_code, 200)
+                for plugin_id in ("camera", "mediapipe_body_state", "mediapipe_hip_angle"):
+                    self.assertEqual(manager.status(plugin_id).state, "running")
+                self.assertEqual(client.get("/api/v1/plugins/mediapipe_hip_angle/frontend.js").status_code, 200)
+                self.assertEqual(client.get("/static/hip_angle_chart.js?v=20261019-4").status_code, 200)
+                parser = IdCollector()
+                parser.feed(client.get("/").text)
+                self.assertIn("data-review-only", parser.attributes["hip-angle-module"])
+                self.assertEqual(parser.attributes["hip-angle-toggle"]["aria-pressed"], "true")
+            for plugin_id in ("camera", "mediapipe_body_state", "mediapipe_hip_angle"):
+                self.assertEqual(manager.status(plugin_id).state, "disabled")
+        self.assertEqual(stopped, ["mediapipe_body_state", "camera"])
+        self.assertFalse(bus.has_subscribers("plugin.result.mediapipe_body_state"))
+
     def test_review_camera_has_skeleton_only_default_and_video_visibility_module(self):
         root = Path(__file__).resolve().parents[2]
         html = (root / "src/emg_receiver/web/static/index.html").read_text(encoding="utf-8")
@@ -98,13 +146,13 @@ class StaticUiTests(unittest.TestCase):
         )
 
         self.assertIn("from '/static/waveform_stream.js?v=20261006-5'", javascript)
-        self.assertIn("from '/static/waveform_renderer.js?v=20261007-7'", javascript)
+        self.assertIn("from '/static/waveform_renderer.js?v=20261019-4'", javascript)
         self.assertIn("/api/v1/waveform", javascript)
         self.assertIn('binaryType = \'arraybuffer\'', javascript)
         self.assertIn("new WaveformStreamStore", javascript)
         self.assertIn("decodeWaveformFrame", javascript)
         self.assertNotIn("waveform.snapshot", javascript)
-        self.assertIn('src="/static/app.js?v=20261007-17"', html)
+        self.assertIn('src="/static/app.js?v=20261019-11"', html)
 
     def test_background_poll_does_not_fetch_or_redraw_waveform_state(self):
         source = (
@@ -156,7 +204,7 @@ class StaticUiTests(unittest.TestCase):
             encoding="utf-8"
         )
         for source in (hand_state, gesture):
-            self.assertIn("from '/static/plugin_chart.js?v=20261006-3'", source)
+            self.assertIn("from '/static/plugin_chart.js?v=20261019-3'", source)
             self.assertIn("export function createVisualization", source)
             self.assertIn("onEvent", source)
             self.assertIn("destroy", source)
@@ -241,7 +289,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("ui.ble.textContent = 'RECONNECTING'", javascript)
         self.assertIn("ui.ble.textContent = 'RECONNECT FAILED'", javascript)
         self.assertIn("event.type === 'receiver.status'", javascript)
-        self.assertIn('src="/static/app.js?v=20261007-17"', html)
+        self.assertIn('src="/static/app.js?v=20261019-11"', html)
 
     def test_waveform_draws_all_channels_in_five_second_window_with_marker_styles(self):
         root = Path(__file__).resolve().parents[2]
@@ -308,7 +356,7 @@ class StaticUiTests(unittest.TestCase):
         )
         self.assertNotIn("grid-template-columns: minmax(0, 2fr)", css)
 
-    def test_modules_panel_has_a_live_display_filter_control(self):
+    def test_modules_panel_shares_display_filter_control_between_live_and_review(self):
         root = Path(__file__).resolve().parents[2]
         html = (root / "src/emg_receiver/web/static/index.html").read_text(
             encoding="utf-8"
@@ -326,7 +374,11 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('id="waveform-filter-high"', html)
         self.assertIn("waveform_filter: { low_hz: lowHz, high_hz: highHz }", javascript)
         self.assertIn("RAW RECORDING AND MODEL INPUT ARE UNAFFECTED", html)
-        self.assertIn('src="/static/app.js?v=20261007-17"', html)
+        parser = IdCollector()
+        parser.feed(html)
+        self.assertNotIn("data-live-only", parser.attributes["waveform-filter-form"])
+        self.assertIn("await reviewController.refreshWaveform()", javascript)
+        self.assertIn('src="/static/app.js?v=20261019-11"', html)
 
     def test_camera_overlay_draws_multiple_hands_and_reports_both_fps_values(self):
         from pathlib import Path
@@ -378,12 +430,12 @@ class StaticUiTests(unittest.TestCase):
         )
 
         self.assertIn(
-            "from '/static/camera_overlay.js?v=20261006-1'",
+            "from '/static/camera_overlay.js?v=20261019-1'",
             javascript,
         )
         self.assertIn("cameraOverlay.onEvent(event);", javascript)
         self.assertIn('aria-label="MediaPipe landmark overlay"', html)
-        self.assertIn('src="/static/app.js?v=20261007-17"', html)
+        self.assertIn('src="/static/app.js?v=20261019-11"', html)
 
     def test_plugin_visualization_host_is_below_waveforms_and_wired_to_events(self):
         from pathlib import Path

@@ -163,7 +163,13 @@ class ReviewService:
         directory, _manifest = self._session(session_key)
         return directory
 
-    def load_session(self, session_key: str) -> dict[str, Any]:
+    def load_session(
+        self,
+        session_key: str,
+        *,
+        low_hz: float = 0.5,
+        high_hz: float = 40.0,
+    ) -> dict[str, Any]:
         directory, manifest = self._session(session_key)
         try:
             exg_path = self._file(directory, "exg", "samples.csv")
@@ -178,13 +184,13 @@ class ReviewService:
                 "counter": int(row["counter"]),
                 **{channel: float(row[channel]) for channel in ("CH1", "CH2", "CH3", "CH4")},
             })
-        display_filter = manifest.get("settings", {}).get("waveform_filter", {})
+        display_filter = {"low_hz": float(low_hz), "high_hz": float(high_hz)}
         if exg:
             preview_filter = LivePreviewFilter(
                 sample_rate=250,
                 channel_count=4,
-                low_hz=float(display_filter.get("low_hz", 0.5)),
-                high_hz=float(display_filter.get("high_hz", 40.0)),
+                low_hz=display_filter["low_hz"],
+                high_hz=display_filter["high_hz"],
             )
             raw_channels = np.asarray([
                 [row[f"CH{channel}"] for row in exg]

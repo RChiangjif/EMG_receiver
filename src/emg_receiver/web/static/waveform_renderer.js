@@ -60,7 +60,7 @@ function canvasGeometry(canvas, ratio) {
   const left = 48 * ratio;
   const right = width - 10 * ratio;
   const top = 6 * ratio;
-  const bottom = height - 25 * ratio;
+  const bottom = height - 40 * ratio;
   return {
     width,
     height,
@@ -73,33 +73,43 @@ function canvasGeometry(canvas, ratio) {
   };
 }
 
-function drawBackground(context, geometry, ratio, labels, relativeStartSeconds = -5) {
+function drawBackground(context, geometry, ratio, labels, review = false) {
   const { left, right, top, bottom, width, height, plotWidth, centerY } = geometry;
   context.clearRect(0, 0, width, height);
   context.strokeStyle = '#222a32';
   context.lineWidth = 1;
-  for (let step = 0; step <= 5; step += 1) {
-    const x = left + step * plotWidth / 5;
+  const ticks = review ? [-2.5, -1, 0, 1, 2.5] : [-5, -4, -3, -2, -1, 0];
+  for (const seconds of ticks) {
+    const x = left + (seconds + (review ? 2.5 : 5)) / 5 * plotWidth;
     context.beginPath();
     context.moveTo(x, top);
     context.lineTo(x, bottom);
     context.stroke();
     context.fillStyle = '#8d98a3';
-    context.font = `${10 * ratio}px ui-monospace, monospace`;
-    context.fillText((relativeStartSeconds + step).toFixed(1), x - 10 * ratio, height - 9 * ratio);
+    context.font = `${15 * ratio}px ui-monospace, monospace`;
+    const label = `${review && seconds > 0 ? '+' : ''}${seconds.toFixed(1)}`;
+    context.textAlign = seconds === ticks.at(-1) ? 'right' : 'center';
+    context.fillText(label, x, height - 22 * ratio);
   }
+  context.textAlign = 'left';
   context.beginPath();
   context.moveTo(left, centerY);
   context.lineTo(right, centerY);
   context.stroke();
   labels.forEach(({ text, color, row = 0 }) => {
     context.fillStyle = color;
-    context.font = `700 ${11 * ratio}px ui-monospace, monospace`;
+    context.font = `700 ${16.5 * ratio}px ui-monospace, monospace`;
     context.fillText(text, 7 * ratio, top + (13 + row * 15) * ratio);
   });
   context.fillStyle = '#8d98a3';
-  context.font = `${10 * ratio}px ui-monospace, monospace`;
-  context.fillText('TIME (S)', right - 50 * ratio, height - 9 * ratio);
+  context.font = `${15 * ratio}px ui-monospace, monospace`;
+  context.textAlign = 'center';
+  context.fillText(
+    'TIME (S)',
+    left + plotWidth / 2,
+    height - 3 * ratio,
+  );
+  context.textAlign = 'left';
 }
 
 export class WaveformRenderer {
@@ -170,15 +180,15 @@ export class WaveformRenderer {
 
   _background(canvas, labels, ratio) {
     const geometry = canvasGeometry(canvas, ratio);
-    const relativeStartSeconds = Number.isFinite(this.reviewPlayheadMs) ? -2.5 : -5;
-    const key = `${geometry.width}:${geometry.height}:${relativeStartSeconds}:${labels.map((item) => item.text).join(':')}`;
+    const review = Number.isFinite(this.reviewPlayheadMs);
+    const key = `${geometry.width}:${geometry.height}:${review}:${labels.map((item) => item.text).join(':')}`;
     let cached = this._backgrounds.get(canvas);
     if (cached?.key === key) return { ...cached, geometry };
     const background = canvas.ownerDocument?.createElement?.('canvas');
     if (!background) return { background: null, geometry, key };
     background.width = geometry.width;
     background.height = geometry.height;
-    drawBackground(background.getContext('2d'), geometry, ratio, labels, relativeStartSeconds);
+    drawBackground(background.getContext('2d'), geometry, ratio, labels, review);
     cached = { background, key };
     this._backgrounds.set(canvas, cached);
     return { ...cached, geometry };
@@ -194,7 +204,7 @@ export class WaveformRenderer {
       geometry,
       ratio,
       labels,
-      Number.isFinite(this.reviewPlayheadMs) ? -2.5 : -5,
+      Number.isFinite(this.reviewPlayheadMs),
     );
     return { context, geometry };
   }
@@ -207,8 +217,9 @@ export class WaveformRenderer {
 
   _sourceX(geometry, timestampNs, nowMs) {
     const { startMs, endMs } = this.timeRange(nowMs);
+    const timestampMs = this._timestampMs(timestampNs);
     return geometry.left
-      + (this._timestampMs(timestampNs) - startMs) / (endMs - startMs) * geometry.plotWidth;
+      + (timestampMs - startMs) / (endMs - startMs) * geometry.plotWidth;
   }
 
   _drawRing(context, geometry, ring, timestampRing, color, scale, nowMs) {
@@ -291,7 +302,7 @@ export class WaveformRenderer {
       context.lineTo(x, geometry.bottom);
       context.stroke();
       context.setLineDash([]);
-      context.font = `${11 * ratio}px ui-monospace, monospace`;
+      context.font = `${16.5 * ratio}px ui-monospace, monospace`;
       context.fillText(
         String(marker.kind).toUpperCase(),
         Math.min(x + 5 * ratio, geometry.right - 82 * ratio),

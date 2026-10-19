@@ -1,25 +1,28 @@
 import { PluginVisualizationHost } from '/static/plugin_visualizations.js?v=20261006-1';
 import { DevelopmentReloader } from '/static/development_reload.js?v=20261006-1';
 import { DashboardStateStore } from '/static/dashboard_state.js?v=20261007-2';
-import { createCameraOverlay } from '/static/camera_overlay.js?v=20261006-1';
+import { createCameraOverlay } from '/static/camera_overlay.js?v=20261019-1';
 import { createReviewCameraView } from '/static/review_camera_view.js?v=20261007-1';
+import { createHipAngleChart } from '/static/hip_angle_chart.js?v=20261019-4';
+import { PreprocessingPage } from '/static/preprocessing_page.js?v=20261019-6';
 import {
   OneShotDiagnostic,
   WaveformStreamStore,
   decodeWaveformFrame,
 } from '/static/waveform_stream.js?v=20261006-5';
-import { WaveformRenderer } from '/static/waveform_renderer.js?v=20261007-7';
+import { WaveformRenderer } from '/static/waveform_renderer.js?v=20261019-4';
 import {
   ReviewController,
   createReviewWaveformStore,
   modelModuleDetail,
-} from '/static/review_controller.js?v=20261007-8';
+} from '/static/review_controller.js?v=20261019-5';
 import {
   categoricalTimelineGeometry,
   modelTimelineGeometry,
   nearestFrameIndex,
   riseLabelGeometry,
-} from '/static/review_timeline.js?v=20261007-3';
+  timelineX,
+} from '/static/review_timeline.js?v=20261019-2';
 
 const ui = {
   ble: document.querySelector('#ble-state'),
@@ -48,6 +51,9 @@ const ui = {
   channelToggles: [...document.querySelectorAll('[data-channel-index]')],
   liveTab: document.querySelector('#live-tab'),
   reviewTab: document.querySelector('#review-tab'),
+  preprocessingTab: document.querySelector('#preprocessing-tab'),
+  preprocessingPage: document.querySelector('#preprocessing-page'),
+  dashboardContent: document.querySelector('#dashboard-content'),
   reviewControls: document.querySelector('#review-controls'),
   reviewSession: document.querySelector('#review-session'),
   reviewPlay: document.querySelector('#review-play'),
@@ -57,6 +63,7 @@ const ui = {
   reviewTime: document.querySelector('#review-time'),
   reviewVideo: document.querySelector('#review-video'),
   cameraLabelToggle: document.querySelector('#camera-label-toggle'),
+  hipAngleToggle: document.querySelector('#hip-angle-toggle'),
   reviewCameraToggle: document.querySelector('#review-camera-toggle'),
   reviewModels: document.querySelector('#review-models'),
   reviewTimelines: document.querySelector('#review-timelines'),
@@ -82,6 +89,7 @@ let cameraStatus = null;
 let mediapipeStatus = null;
 let dashboardMode = 'live';
 let cameraLabelEnabled = true;
+let hipAngleEnabled = true;
 const BLE_LABELS = {
   idle: 'IDLE',
   connecting: 'CONNECTING',
@@ -125,7 +133,7 @@ function render(next) {
 }
 
 function renderWaveformMetadata(waveform, receiver) {
-  if (dashboardMode === 'review') return;
+  if (dashboardMode !== 'live') return;
   ui.samples.textContent = `${waveform.received_samples} SAMPLES`;
   const saturatedChannels = waveform.saturated_channels || [];
   if (saturatedChannels.length) {
@@ -225,6 +233,7 @@ function renderPlugins(plugins, locked) {
 }
 
 function renderCamera(plugins) {
+  if (dashboardMode === 'preprocessing') return;
   if (dashboardMode === 'review') {
     ui.cameraState.textContent = 'RECORDED · TIMESTAMP ALIGNED';
     return;
@@ -307,7 +316,7 @@ function drawBodyStateTimeline(canvas, session, playheadNs) {
     context.fillStyle = row.state === 'STANDING'
       ? '#52d4a2' : (row.state === 'SITTING' ? '#ffc857' : '#6b7280');
     context.fillRect(
-      (left - start) / (end - start) * width, 0,
+      timelineX(left, { startNs: start, endNs: end, width }), 0,
       Math.max(1, (right - left) / (end - start) * width), height,
     );
   });
@@ -315,7 +324,7 @@ function drawBodyStateTimeline(canvas, session, playheadNs) {
   context.lineWidth = 2;
   (session?.rise_timestamps_ns || []).forEach((timestamp) => {
     if (timestamp < start || timestamp > end) return;
-    const x = (timestamp - start) / (end - start) * width;
+    const x = timelineX(timestamp, { startNs: start, endNs: end, width });
     context.beginPath(); context.moveTo(x, 0); context.lineTo(x, height); context.stroke();
   });
 }
@@ -378,6 +387,7 @@ function drawRecordedPluginTimeline(canvas, rows, playheadNs) {
 
 let reviewTimelineDraws = [];
 let reviewPoseIndex = null;
+let reviewHipAngleChart = null;
 
 function currentTimelinePlayhead() {
   return dashboardMode === 'live'
@@ -390,10 +400,21 @@ function drawReviewTimelines(playhead = currentTimelinePlayhead()) {
 }
 
 function rebuildReviewTimelines() {
+  reviewHipAngleChart?.destroy();
+  reviewHipAngleChart = null;
   const session = reviewController.session;
   const items = [];
   const draws = [];
   if (dashboardMode === 'review' && session) {
+    if (hipAngleEnabled) {
+      const article = document.createElement('article');
+      article.className = 'plugin-visualization';
+      const chart = createHipAngleChart({ root: article, animate: false });
+      chart.setSamples(session.body_timeline || []);
+      reviewHipAngleChart = chart;
+      items.push(article);
+      draws.push((playhead) => chart.setReviewPlayhead(playhead));
+    }
     if (cameraLabelEnabled) {
       const body = createTimeline('CAMERA LABEL · 135° BODY STATE');
       items.push(body.article);
@@ -480,6 +501,8 @@ function renderReviewSessionLoading(sessionKey) {
   waveformRenderer.setStore(null);
   waveformRenderer.reset();
   reviewTimelineDraws = [];
+  reviewHipAngleChart?.destroy();
+  reviewHipAngleChart = null;
   ui.reviewTimelines.replaceChildren();
 }
 
@@ -498,7 +521,7 @@ function renderReviewSession(session) {
   ui.reviewProgress.max = String(duration);
   ui.reviewProgress.value = '0';
   ui.samples.textContent = `${session.exg.length} RECORDED SAMPLES`;
-  ui.warmup.textContent = `${session.display_filter.low_hz}–${session.display_filter.high_hz} Hz · RECORDED DISPLAY FILTER`;
+  ui.warmup.textContent = `${session.display_filter.low_hz}–${session.display_filter.high_hz} Hz · DISPLAY ONLY`;
   if (dashboardMode === 'review') waveformRenderer.setStore(createReviewWaveformStore(session));
   reviewPoseIndex = null;
   rebuildReviewTimelines();
@@ -543,18 +566,27 @@ function switchDashboardMode(mode) {
   dashboardMode = mode;
   cameraOverlay.setMode(mode);
   document.body.classList.toggle('review-mode', mode === 'review');
+  document.body.classList.toggle('preprocessing-mode', mode === 'preprocessing');
+  ui.dashboardContent.hidden = mode === 'preprocessing';
+  ui.preprocessingPage.hidden = mode !== 'preprocessing';
   ui.reviewControls.hidden = mode !== 'review';
   ui.liveTab.setAttribute('aria-selected', String(mode === 'live'));
   ui.reviewTab.setAttribute('aria-selected', String(mode === 'review'));
+  ui.preprocessingTab.setAttribute('aria-selected', String(mode === 'preprocessing'));
   ui.liveTab.tabIndex = mode === 'live' ? 0 : -1;
   ui.reviewTab.tabIndex = mode === 'review' ? 0 : -1;
+  ui.preprocessingTab.tabIndex = mode === 'preprocessing' ? 0 : -1;
   ui.reviewVideo.hidden = mode !== 'review';
-  ui.camera.hidden = mode === 'review' || !cameraStreaming;
-  if (mode === 'review') {
-    if (cameraStreaming) {
-      ui.camera.removeAttribute('src');
-      cameraStreaming = false;
-    }
+  ui.camera.hidden = mode !== 'live' || !cameraStreaming;
+  if (mode !== 'live' && cameraStreaming) {
+    ui.camera.removeAttribute('src');
+    cameraStreaming = false;
+  }
+  if (mode === 'preprocessing') {
+    waveformRenderer.stop();
+    waveformRenderer.setStore(null);
+  } else if (mode === 'review') {
+    waveformRenderer.start();
     ui.cameraPlaceholder.hidden = Boolean(reviewController.session);
     if (reviewController.session) renderReviewSession(reviewController.session);
     else {
@@ -563,6 +595,7 @@ function switchDashboardMode(mode) {
     }
     if (reviewController.playheadNs) renderReviewPlayhead(reviewController.playheadNs, reviewController.session);
   } else {
+    waveformRenderer.start();
     reviewPoseIndex = null;
     waveformRenderer.setLiveMode();
     waveformRenderer.setStore(waveformStore);
@@ -583,6 +616,12 @@ const reviewController = new ReviewController({
   onSessions: renderReviewSessions,
   onModels: renderReviewModels,
   onPlayhead: renderReviewPlayhead,
+});
+const preprocessingPage = new PreprocessingPage({
+  root: ui.preprocessingPage,
+  api,
+  getDisplayFilter: () => state?.settings?.waveform_filter,
+  onReview: (sessionKey, timestampNs) => activateTab('review', { sessionKey, timestampNs }),
 });
 
 async function setPlugin(id, enabled) {
@@ -631,6 +670,7 @@ async function updateWaveformFilter(event) {
       }),
     });
     render(await api('/state'));
+    await reviewController.refreshWaveform();
   } catch (error) {
     ui.waveformFilterStatus.textContent = `FILTER ERROR · ${error.message}`;
     ui.waveformFilterStatus.classList.add('warning');
@@ -645,11 +685,13 @@ ui.channelToggles.forEach((toggle) => {
 
 ui.waveformFilterForm.addEventListener('submit', updateWaveformFilter);
 
-async function activateTab(mode) {
+async function activateTab(mode, options) {
   try {
-    const activation = reviewController.activate(mode);
-    (mode === 'live' ? ui.liveTab : ui.reviewTab).focus();
+    const activation = reviewController.activate(mode, options);
+    const tabs = { live: ui.liveTab, review: ui.reviewTab, preprocessing: ui.preprocessingTab };
+    tabs[mode].focus();
     await activation;
+    if (mode === 'preprocessing' && dashboardMode === mode) await preprocessingPage.activate();
   } catch (error) {
     console.error('SESSION REVIEW:', error);
   }
@@ -657,14 +699,17 @@ async function activateTab(mode) {
 
 ui.liveTab.addEventListener('click', () => activateTab('live'));
 ui.reviewTab.addEventListener('click', () => activateTab('review'));
-[ui.liveTab, ui.reviewTab].forEach((tab) => {
+ui.preprocessingTab.addEventListener('click', () => activateTab('preprocessing'));
+const dashboardTabs = [ui.liveTab, ui.reviewTab, ui.preprocessingTab];
+const dashboardModes = ['live', 'review', 'preprocessing'];
+dashboardTabs.forEach((tab, index) => {
   tab.addEventListener('keydown', (event) => {
     if (event.key === 'ArrowRight') {
       event.preventDefault();
-      void activateTab(tab === ui.liveTab ? 'review' : 'live');
+      void activateTab(dashboardModes[(index + 1) % dashboardTabs.length]);
     } else if (event.key === 'ArrowLeft') {
       event.preventDefault();
-      void activateTab(tab === ui.reviewTab ? 'live' : 'review');
+      void activateTab(dashboardModes[(index + dashboardTabs.length - 1) % dashboardTabs.length]);
     }
   });
 });
@@ -672,6 +717,12 @@ ui.reviewSession.addEventListener('change', () => reviewController.selectSession
 ui.cameraLabelToggle.addEventListener('click', () => {
   cameraLabelEnabled = !cameraLabelEnabled;
   ui.cameraLabelToggle.textContent = cameraLabelEnabled ? 'DISABLE' : 'ENABLE';
+  rebuildReviewTimelines();
+});
+ui.hipAngleToggle.addEventListener('click', () => {
+  hipAngleEnabled = !hipAngleEnabled;
+  ui.hipAngleToggle.textContent = hipAngleEnabled ? 'DISABLE' : 'ENABLE';
+  ui.hipAngleToggle.setAttribute('aria-pressed', String(hipAngleEnabled));
   rebuildReviewTimelines();
 });
 ui.reviewCameraToggle.addEventListener('click', () => reviewCameraView.toggle());

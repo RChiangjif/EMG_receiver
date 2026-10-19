@@ -337,7 +337,7 @@ test('MediaPipe visualization maps the recording event onto its chart timeline',
   );
   const browserSource = await readFile(frontendPath, 'utf8');
   const executableSource = browserSource.replace(
-    "'/static/plugin_chart.js?v=20261006-3'",
+    "'/static/plugin_chart.js?v=20261019-3'",
     JSON.stringify(chartUrl),
   );
   const frontend = await import(
@@ -378,7 +378,7 @@ test('body-state visualization shows legacy sitting and standing colors', async 
   const browserSource = await readFile(frontendPath, 'utf8');
   assert.doesNotMatch(browserSource, /PREPARE|SEAT_OFF|RISING/);
   const executableSource = browserSource.replace(
-    "'/static/plugin_chart.js?v=20261006-3'",
+    "'/static/plugin_chart.js?v=20261019-3'",
     JSON.stringify(chartUrl),
   );
   const frontend = await import(
@@ -431,7 +431,7 @@ test('EXG hand-state visualization shares the recording epoch marker', async () 
   );
   const browserSource = await readFile(frontendPath, 'utf8');
   const executableSource = browserSource.replace(
-    "'/static/plugin_chart.js?v=20261006-3'",
+    "'/static/plugin_chart.js?v=20261019-3'",
     JSON.stringify(chartUrl),
   );
   const frontend = await import(

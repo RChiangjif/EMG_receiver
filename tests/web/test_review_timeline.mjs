@@ -81,3 +81,53 @@ test('camera rising label marks only the 100 ms before rise onset', () => {
   ]);
   assert.deepEqual(geometry.markers, [50, 200]);
 });
+
+test('review keeps past left and future right and moves events left as playback advances', () => {
+  const range = {
+    startNs: 2_500_000_000, endNs: 7_500_000_000, width: 500, height: 100,
+  };
+  assert.equal(timeline.timelineX(7_500_000_000, range), 500);
+  assert.equal(timeline.timelineX(5_000_000_000, range), 250);
+  assert.equal(timeline.timelineX(2_500_000_000, range), 0);
+  assert.equal(timeline.timelineX(5_000_000_000, {
+    ...range, startNs: 3_500_000_000, endNs: 8_500_000_000,
+  }), 150);
+  const geometry = modelTimelineGeometry({
+    timestamps_ns: [4_000_000_000, 6_000_000_000],
+    rising_probabilities: [0.25, 0.75],
+    trigger_marker_timestamps_ns: [5_100_000_000],
+    threshold: 0.6,
+  }, range);
+  assert.deepEqual(geometry.probabilities, [{ x: 150, y: 75 }, { x: 350, y: 25 }]);
+  assert.deepEqual(geometry.triggers, [260]);
+});
+
+test('review bands retain positive widths and rising remains before its onset', () => {
+  const range = { startNs: 900_000_000, endNs: 1_400_000_000, width: 500 };
+  const geometry = timeline.riseLabelGeometry([950_000_000, 1_100_000_000, 1_450_000_000], range);
+  assert.deepEqual(geometry.bands, [
+    { x: 0, width: 50 }, { x: 100, width: 100 }, { x: 450, width: 50 },
+  ]);
+  assert.deepEqual(geometry.markers, [50, 200]);
+  assert.deepEqual(categoricalTimelineGeometry([
+    { timestamp_ns: 900_000_000, state: 'SITTING' },
+    { timestamp_ns: 1_100_000_000, state: 'STANDING' },
+    { timestamp_ns: 1_400_000_000, state: 'STANDING' },
+  ], range, 'state'), [
+    { label: 'SITTING', x: 0, width: 200 },
+    { label: 'STANDING', x: 200, width: 300 },
+  ]);
+});
+
+test('hip angle uses the full 0–180 degree axis and breaks the curve at missing poses', () => {
+  const rows = [
+    { timestamp_ns: 0, hip_angle: 0 },
+    { timestamp_ns: 1_000_000_000, hip_angle: 90 },
+    { timestamp_ns: 2_000_000_000, hip_angle: null },
+    { timestamp_ns: 3_000_000_000, hip_angle: 180 },
+  ];
+  const range = { startNs: 0, endNs: 5_000_000_000, width: 500, height: 180 };
+  assert.deepEqual(timeline.hipAngleTimelineGeometry(rows, range), [
+    [{ x: 0, y: 180 }, { x: 100, y: 90 }], [{ x: 300, y: 0 }],
+  ]);
+});

@@ -177,6 +177,42 @@ test('renderer switches between live right-edge and centered review time ranges'
   assert.deepEqual(renderer.timeRange(12_000), { startMs: 7_000, endMs: 12_000 });
 });
 
+test('review waveform moves right to left through zero with past left and future right', () => {
+  const renderer = new WaveformRenderer({});
+  const geometry = { left: 0, plotWidth: 100 };
+  const timestamps = [2_500_000_000n, 5_000_000_000n, 7_500_000_000n];
+  renderer.setReviewPlayhead(5_000);
+  assert.deepEqual(timestamps.map((timestamp) => renderer._sourceX(geometry, timestamp, 99_000)), [0, 50, 100]);
+  const positions = [4_000, 5_000, 6_000].map((playhead) => {
+    renderer.setReviewPlayhead(playhead);
+    return renderer._sourceX(geometry, 5_000_000_000n, 99_000);
+  });
+  assert.deepEqual(positions, [70, 50, 30]);
+  renderer.setLiveMode();
+  assert.deepEqual(timestamps.map((timestamp) => renderer._sourceX(geometry, timestamp, 7_500)), [0, 50, 100]);
+});
+
+test('review axis labels run from negative on the left through zero to positive on the right', () => {
+  const labels = [];
+  const context = {
+    clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+    fillText(text, x) { labels.push({ text, x }); },
+  };
+  const canvas = { clientWidth: 800, clientHeight: 150, getContext: () => context };
+  const renderer = new WaveformRenderer({ devicePixelRatio: () => 1 });
+  renderer.setReviewPlayhead(5_000);
+  renderer._prepare(canvas, [], 1);
+  const positive = labels.find((label) => label.text === '+2.5');
+  const zero = labels.find((label) => label.text === '0.0');
+  const negative = labels.find((label) => label.text === '-2.5');
+  assert.ok(negative.x < zero.x && zero.x < positive.x);
+  labels.length = 0;
+  renderer.setLiveMode();
+  renderer._prepare(canvas, [], 1);
+  assert.equal(labels[0].text, '-5.0');
+  assert.equal(labels[5].text, '0.0');
+});
+
 test('advancing review playhead preserves cached static waveform backgrounds', () => {
   const renderer = new WaveformRenderer({ store: { windowSeconds: 5 } });
   const backgrounds = renderer._backgrounds;
