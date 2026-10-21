@@ -147,6 +147,19 @@ export class ReviewController {
     this.onSessions(this.sessions);
   }
 
+  renameSession(oldKey, renamed) {
+    const sessions = this.sessions.map((item) => item.session_key === oldKey ? { ...item, ...renamed } : item);
+    const selected = this.sessionKey === oldKey;
+    const playheadNs = this.playheadNs;
+    this.forgetSession(oldKey);
+    this.sessions = sessions;
+    if (selected) {
+      this.sessionKey = renamed.session_key;
+      this.playheadNs = playheadNs;
+    }
+    this.onSessions(this.sessions);
+  }
+
   async activate(mode, { sessionKey = null, timestampNs = null } = {}) {
     if (!['live', 'review', 'preprocessing'].includes(mode)) throw new Error(`unknown dashboard mode: ${mode}`);
     const activationVersion = ++this.activationVersion;

@@ -103,6 +103,13 @@ export class EpochPreview {
     this.title.textContent = `${this.window.display_name ?? this.window.session_key} · EPOCH ${this.window.event_index}`;
   }
 
+  async renameSession(oldKey, renamed) {
+    this.cache.delete(oldKey);
+    if (this.window?.session_key !== oldKey) return;
+    const timestampNs = this.session ? this.playheadNs : this.initialTimestampNs;
+    await this.select({ ...this.window, ...renamed }, { timestampNs, autoplay: false });
+  }
+
   async select(window, { timestampNs = null, autoplay = true } = {}) {
     const version = ++this.selectionVersion;
     this.video.pause();

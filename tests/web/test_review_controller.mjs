@@ -107,6 +107,45 @@ test('Review baseline displays existing recorded results without running inferen
   controller.stopPlaybackSync();
 });
 
+test('renaming a session invalidates old paths and restores Review under the new directory name', async () => {
+  const video = fakeVideo();
+  const requests = [];
+  const renamed = { session_key: '起立測試 (第一次)', display_name: '起立測試 (第一次)' };
+  const controller = new ReviewController({
+    video,
+    api: async (path) => {
+      requests.push(path);
+      if (path === '/review/models') return [];
+      if (path === '/review/sessions') return [{ ...session, ...renamed }];
+      assert.equal(path, `/review/sessions/${encodeURIComponent(renamed.session_key)}`);
+      return { ...session, ...renamed };
+    },
+  });
+  controller.sessions = [{ ...session }];
+  controller.session = { ...session };
+  controller.sessionKey = session.session_key;
+  controller.playheadNs = 6_000_000_000;
+  controller.baselineCache.set(session.session_key, []);
+  controller.replayCache.set(`${session.session_key}\0model`, {});
+
+  controller.renameSession(session.session_key, renamed);
+
+  assert.equal(controller.sessionKey, renamed.session_key);
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(controller.session, null);
+  assert.equal(video.src, '');
+  assert.equal(controller.sessions[0].session_key, renamed.session_key);
+  assert.equal(controller.baselineCache.has(session.session_key), false);
+  assert.equal(controller.replayCache.size, 0);
+  await controller.activate('review');
+  assert.equal(controller.session.session_key, renamed.session_key);
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(video.playCalls, 0);
+  assert.ok(video.src.includes(encodeURIComponent(renamed.session_key)));
+  assert.equal(requests.filter((path) => path.includes(session.session_key)).length, 0);
+  controller.stopPlaybackSync();
+});
+
 test('switching sessions during autoplay does not replay baseline for the stale selection', async () => {
   let finishPlay;
   let finishSecond;

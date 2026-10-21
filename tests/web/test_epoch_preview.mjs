@@ -117,6 +117,27 @@ test('fast view loads only camera metadata, aligns pose and reuses the session f
   preview.deactivate();
 });
 
+test('renaming the selected session reloads its new video path and preserves the paused playhead', async () => {
+  const requests = [];
+  const { preview, video } = fixture(async (url) => { requests.push(url); return session; });
+  await preview.select({ ...epoch });
+  preview.seek(5 * second);
+
+  await preview.renameSession('demo(walking)', { session_key: '起立測試 (第一次)', display_name: '起立測試 (第一次)' });
+
+  assert.equal(preview.window.session_key, '起立測試 (第一次)');
+  assert.equal(preview.sessionKey, '起立測試 (第一次)');
+  assert.ok(video.src.includes(encodeURIComponent('起立測試 (第一次)')));
+  assert.equal(video.currentTime, 2.5);
+  assert.equal(video.paused, true);
+  assert.equal(preview.cache.has('demo(walking)'), false);
+  assert.deepEqual(requests, [
+    '/review/sessions/demo(walking)/camera',
+    `/review/sessions/${encodeURIComponent('起立測試 (第一次)')}/camera`,
+  ]);
+  preview.deactivate();
+});
+
 test('the rise marker follows the playable range when the recording clips an epoch', async () => {
   const { preview } = fixture(async () => session);
   await preview.select({ ...epoch, timestamp_ns: String(second / 2) });

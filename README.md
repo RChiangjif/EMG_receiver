@@ -175,8 +175,9 @@ CH1–CH4、髖角與起立紅線；EMG 使用左側 mV 軸，髖角使用右側
 5 秒 trailing median + 5–70 Hz preprocessing，並切換顯示通道與共用振幅刻度。
 預設不選取 session；顯示流程預設使用目前 Live 的 bandpass 參數。
 勾選／取消 session、切換流程或修改 bandpass 參數後自動更新波形。
-每筆 session 旁的 `RENAME` 可修改並保存顯示名稱，清單、epoch、Fast View 與 Review 同步使用；
-名稱存於 `session.json` 的 `display_name`，資料夾及 session 識別碼維持原值。
+每筆 session 旁的 `RENAME` 會實際重新命名資料夾，清單、epoch、Fast View 與 Review 同步使用新路徑；
+`session.json` 的 `display_name` 同步更新，錄製時的 `session_id` 與資料內容保留。
+提交並推送 session 後，其他電腦拉取也會取得相同的資料夾名稱。
 
 旁邊的 `DELETE` 確認一次後刪除整個 session，包含原始 EMG、影片、姿態與 labels。
 刪除後同步移除清單、epoch 與該 session 的預覽／Review 選擇。

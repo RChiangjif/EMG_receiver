@@ -11,12 +11,13 @@ const PIPELINE_DETAILS = {
 };
 
 export class PreprocessingPage {
-  constructor({ root, api, getDisplayFilter, onReview, onSessionDeleted = () => {}, preferences }) {
+  constructor({ root, api, getDisplayFilter, onReview, onSessionDeleted = () => {}, onSessionRenamed = () => {}, preferences }) {
     this.root = root;
     this.api = api;
     this.getDisplayFilter = getDisplayFilter;
     this.onReview = onReview;
     this.onSessionDeleted = onSessionDeleted;
+    this.onSessionRenamed = onSessionRenamed;
     this.preferences = preferences;
     const saved = preferences.get('preprocessing');
     this.savedPreview = saved.preview ?? null;
@@ -221,25 +222,33 @@ export class PreprocessingPage {
     if (displayName === null) return;
     button.disabled = true;
     try {
-      const renamed = await this.api(`/review/sessions/${encodeURIComponent(session.session_key)}`, {
+      const oldKey = session.session_key;
+      const renamed = await this.api(`/review/sessions/${encodeURIComponent(oldKey)}`, {
         method: 'PATCH', body: JSON.stringify({ display_name: displayName }),
       });
-      session.display_name = renamed.display_name;
+      const processing = this.form.getAttribute('aria-busy') === 'true';
+      this.requestVersion += 1;
+      this.form.setAttribute('aria-busy', 'false');
+      Object.assign(session, renamed);
+      const row = button.closest('.preprocessing-session');
+      row.dataset.sessionKey = renamed.session_key;
+      row.querySelector('input').value = renamed.session_key;
+      if (this.selectedSessions.delete(oldKey)) this.selectedSessions.add(renamed.session_key);
+      if (this.savedPreview?.session_key === oldKey) this.savedPreview.session_key = renamed.session_key;
       name.textContent = renamed.display_name;
       button.setAttribute('aria-label', `Rename ${renamed.display_name}`);
-      button.closest('.preprocessing-session').querySelector('.preprocessing-session-delete')
+      row.querySelector('.preprocessing-session-delete')
         .setAttribute('aria-label', `刪除 Session ${renamed.display_name}`);
-      this.events.querySelectorAll('.aligned-event h3').forEach((heading, index) => {
-        const window = this.windows[index];
-        if (window.session_key === session.session_key) {
-          window.display_name = renamed.display_name;
-          heading.textContent = this.windowTitle(window, index);
-        }
-      });
-      if (this.preview.window?.session_key === session.session_key) {
-        this.preview.window.display_name = renamed.display_name;
-        this.preview.renderTitle();
+      this.onSessionRenamed(oldKey, renamed);
+      await this.preview.renameSession(oldKey, renamed);
+      for (const window of this.windows) {
+        if (window.session_key === oldKey) Object.assign(window, renamed);
       }
+      this.events.querySelectorAll('.aligned-event h3').forEach((heading, index) => {
+        heading.textContent = this.windowTitle(this.windows[index], index);
+      });
+      this.savePreferences();
+      if (processing) await this.apply();
       this.status.textContent = `已重新命名：${renamed.display_name}`;
       this.status.classList.remove('warning');
     } catch (error) {

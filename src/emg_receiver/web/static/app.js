@@ -708,6 +708,14 @@ const preprocessingPage = new PreprocessingPage({
   getDisplayFilter: () => state?.settings?.waveform_filter,
   preferences: modePreferences,
   onReview: (sessionKey, timestampNs) => activateTab('review', { sessionKey, timestampNs }),
+  onSessionRenamed: (oldKey, renamed) => {
+    reviewController.renameSession(oldKey, renamed);
+    const selection = modePreferences.get('review').selection;
+    if (selection?.session_key === oldKey) {
+      modePreferences.save('review', { selection: { ...selection, session_key: renamed.session_key } });
+    }
+    saveReviewPreferences();
+  },
   onSessionDeleted: (sessionKey) => {
     reviewController.forgetSession(sessionKey);
     if (modePreferences.get('review').selection?.session_key === sessionKey) {

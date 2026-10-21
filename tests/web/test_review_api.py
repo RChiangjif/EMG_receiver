@@ -202,33 +202,50 @@ def test_review_lists_only_finalized_video_sessions_newest_first_and_keeps_direc
     assert [item["session_key"] for item in response.json()] == ["newer", "older(walking)"]
 
 
-def test_rename_persists_display_name_across_views_without_changing_recorded_files(tmp_path):
+def test_rename_moves_session_directory_across_views_without_changing_recorded_files(tmp_path):
     session = _write_session(tmp_path, "demo(walking)", "completed", 1_000_000_000)
     (session / "sit_to_stand.csv").write_text("timestamp_ns\n1000000000\n", encoding="utf-8")
-    original = {path: path.read_bytes() for path in session.rglob("*") if path.is_file()}
-    original_manifest = json.loads(original[session / "session.json"])
+    original = {path.relative_to(session): path.read_bytes() for path in session.rglob("*") if path.is_file()}
+    original_manifest = json.loads(original[Path("session.json")])
+    renamed = tmp_path / "起立測試 (第一次)"
+    new_route = "/review/sessions/起立測試 (第一次)"
     with _client(tmp_path) as client:
         response = client.patch(
-            "/api/v1/review/sessions/demo(walking)", json={"display_name": "  起立測試 / 第一次  "},
+            "/api/v1/review/sessions/demo(walking)", json={"display_name": "  起立測試 (第一次)  "},
         )
         assert response.status_code == 200
-        assert response.json() == {"session_key": "demo(walking)", "display_name": "起立測試 / 第一次"}
+        assert response.json() == {"session_key": renamed.name, "display_name": renamed.name}
+        assert not session.exists()
+        assert renamed.is_dir()
+        assert client.get("/api/v1/review/sessions/demo(walking)").status_code == 404
         for route in (
-            "/review/sessions", "/preprocessing/sessions", "/review/sessions/demo(walking)",
-            "/review/sessions/demo(walking)/camera", "/preprocessing/sessions/demo(walking)",
+            "/review/sessions", "/preprocessing/sessions", new_route,
+            new_route + "/camera", "/preprocessing/sessions/起立測試 (第一次)",
         ):
             payload = client.get("/api/v1" + route).json()
             item = payload[0] if isinstance(payload, list) else payload
-            assert item["session_key"] == "demo(walking)"
-            assert item["display_name"] == "起立測試 / 第一次"
+            assert item["session_key"] == renamed.name
+            assert item["display_name"] == renamed.name
 
-    assert ReviewService(tmp_path).list_sessions()[0]["display_name"] == "起立測試 / 第一次"
-    assert json.loads((session / "session.json").read_text()) == {
-        **original_manifest, "display_name": "起立測試 / 第一次",
+    assert ReviewService(tmp_path).list_sessions()[0]["session_key"] == renamed.name
+    assert json.loads((renamed / "session.json").read_text()) == {
+        **original_manifest, "display_name": renamed.name,
     }
-    assert all(path.read_bytes() == content for path, content in original.items() if path.name != "session.json")
-    assert {path for path in session.rglob("*") if path.is_file()} == set(original)
-    assert not list(session.glob(".session_name_*"))
+    assert all((renamed / path).read_bytes() == content for path, content in original.items() if path.name != "session.json")
+    assert {path.relative_to(renamed) for path in renamed.rglob("*") if path.is_file()} == set(original)
+    assert not list(renamed.glob(".session_edit_*"))
+
+
+def test_rename_rejects_directory_paths_and_existing_destinations_without_changing_sessions(tmp_path):
+    source = _write_session(tmp_path, "source", "completed", 100)
+    target = _write_session(tmp_path, "target", "completed", 200)
+    original = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    with _client(tmp_path) as client:
+        for name in (".", "..", "../outside", "nested/name", "nested\\name", "target"):
+            response = client.patch("/api/v1/review/sessions/source", json={"display_name": name})
+            assert response.status_code == 422, name
+    assert source.is_dir() and target.is_dir()
+    assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == original
 
 
 def test_rename_rejects_blank_names_and_sessions_that_are_not_finalized(tmp_path):

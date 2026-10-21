@@ -137,11 +137,18 @@ class ReviewService:
         display_name = display_name.strip()
         if not display_name:
             raise ValueError("Session 名稱不能為空白。")
-        with self._session_edit_lock:
+        if display_name in {".", ".."} or any(separator in display_name for separator in ("/", "\\")):
+            raise ValueError("Session 名稱必須是單一資料夾名稱，不能包含路徑分隔符號。")
+        with self._session_edit_lock, self._video_lock:
             directory, manifest = self._session(session_key)
+            destination = directory.with_name(display_name)
+            if destination != directory:
+                if destination.is_symlink() or (destination.exists() and not destination.samefile(directory)):
+                    raise ValueError("已有同名 Session 資料夾，請使用其他名稱。")
+                directory = directory.rename(destination)
             manifest["display_name"] = display_name
             self._write_json(directory / "session.json", manifest)
-        return {"session_key": session_key, "display_name": display_name}
+        return {"session_key": directory.name, "display_name": display_name}
 
     def delete_session(self, session_key: str) -> dict[str, str]:
         with self._session_edit_lock, self._video_lock:
