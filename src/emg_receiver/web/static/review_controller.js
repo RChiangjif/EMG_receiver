@@ -1,9 +1,10 @@
-import { TypedRing } from './waveform_stream.js?v=20261006-5';
+import { TypedRing } from './waveform_stream.js';
+import { FrameLoop } from './waveform_renderer.js';
 import {
   correctedPlaybackRate,
   mediaTimeForTimestamp,
   timestampForMediaTime,
-} from './review_timeline.js?v=20261019-2';
+} from './review_timeline.js';
 
 const reviewWaveformStores = new WeakMap();
 
@@ -34,9 +35,6 @@ export function createReviewWaveformStore(session) {
     exgTimestampRing: timestamps,
     latestExgSampleIndex: rows.length ? BigInt(rows.length - 1) : null,
     latestExgTimestampNs: rows.length ? BigInt(rows.at(-1).timestamp_ns) : null,
-    accRings: [],
-    accTimestampRing: new TypedRing(1, BigInt64Array, 0n),
-    latestAccSampleIndex: null,
     reset() {},
   };
   reviewWaveformStores.set(session, store);
@@ -47,33 +45,52 @@ export class ReviewController {
   constructor({
     api,
     video,
+    getDisplayFilter = () => null,
+    initialSelection = null,
     onModeChange = () => {},
     onSession = () => {},
     onSessionLoading = () => {},
     onSessions = () => {},
     onModels = () => {},
+    onBaseline = () => {},
     onPlayhead = () => {},
     videoUrl = (key) => `/api/v1/review/sessions/${encodeURIComponent(key)}/video?format=h264-v1`,
     requestFrame = (callback) => globalThis.requestAnimationFrame?.(callback) ?? null,
     cancelFrame = (frameId) => globalThis.cancelAnimationFrame?.(frameId),
+    monotonicNow = () => performance.now(),
   }) {
     this.api = api;
     this.video = video;
+    this.getDisplayFilter = getDisplayFilter;
     this.onModeChange = onModeChange;
     this.onSession = onSession;
     this.onSessionLoading = onSessionLoading;
     this.onSessions = onSessions;
     this.onModels = onModels;
+    this.onBaseline = onBaseline;
+    this.baselineEnabled = true;
+    this.baselineCache = new Map();
     this.onPlayhead = onPlayhead;
     this.videoUrl = videoUrl;
-    this.requestFrame = requestFrame;
-    this.cancelFrame = cancelFrame;
+    this.monotonicNow = monotonicNow;
+    this.playbackClock = null;
+    // Firefox can repeat currentTime for several video frames. Anchor to media
+    // events and advance between them using the monotonic presentation clock.
+    video?.addEventListener?.('playing', () => this.anchorPlaybackClock(true));
+    for (const event of ['pause', 'waiting', 'seeking', 'ended', 'emptied']) {
+      video?.addEventListener?.(event, () => this.anchorPlaybackClock(false));
+    }
+    for (const event of ['seeked', 'ratechange']) {
+      video?.addEventListener?.(event, () => this.anchorPlaybackClock(
+        !video.paused && !video.seeking && video.readyState >= video.HAVE_FUTURE_DATA,
+      ));
+    }
     this.mode = 'live';
     this.sessions = [];
     this.models = [];
     this.session = null;
-    this.sessionKey = null;
-    this.playheadNs = null;
+    this.sessionKey = initialSelection?.session_key ?? null;
+    this.playheadNs = initialSelection?.playhead_ns ?? null;
     this.pendingSeekNs = null;
     this.enabledModels = new Set();
     this.pendingModels = new Map();
@@ -85,8 +102,11 @@ export class ReviewController {
     this.selectionVersion = 0;
     this.waveformVersion = 0;
     this.activationVersion = 0;
-    this.playbackFrameId = null;
-    this._playbackTick = this._playbackTick.bind(this);
+    this.playbackLoop = new FrameLoop({
+      draw: () => this.syncFromVideo(),
+      requestFrame,
+      cancelFrame,
+    });
   }
 
   async loadModels() {
@@ -105,6 +125,28 @@ export class ReviewController {
     return this.sessions;
   }
 
+  forgetSession(sessionKey) {
+    this.baselineCache.delete(sessionKey);
+    this.sessions = this.sessions.filter((item) => item.session_key !== sessionKey);
+    for (const key of this.replayCache.keys()) {
+      if (key.startsWith(`${sessionKey}\0`)) this.replayCache.delete(key);
+    }
+    if (this.sessionKey === sessionKey) {
+      this.selectionVersion += 1;
+      this.waveformVersion += 1;
+      this.stopPlaybackSync();
+      this.video?.pause();
+      this.video?.removeAttribute('src');
+      this.video?.load();
+      this.anchorPlaybackClock(false);
+      this.session = null;
+      this.sessionKey = null;
+      this.playheadNs = null;
+      this.pendingSeekNs = null;
+    }
+    this.onSessions(this.sessions);
+  }
+
   async activate(mode, { sessionKey = null, timestampNs = null } = {}) {
     if (!['live', 'review', 'preprocessing'].includes(mode)) throw new Error(`unknown dashboard mode: ${mode}`);
     const activationVersion = ++this.activationVersion;
@@ -118,7 +160,9 @@ export class ReviewController {
       if (sessionKey !== null) {
         await this.selectSession(sessionKey, false, timestampNs);
       } else if (!this.session && this.sessions.length) {
-        await this.selectSession(this.sessions[0].session_key, true);
+        const savedSession = this.sessions.find((session) => session.session_key === this.sessionKey);
+        if (savedSession) await this.selectSession(savedSession.session_key, false, this.playheadNs);
+        else await this.selectSession(this.sessions[0].session_key, true);
       } else if (this.session) {
         await this.refreshWaveform();
       }
@@ -131,6 +175,12 @@ export class ReviewController {
       this.mode = mode;
       this.onModeChange(mode);
     }
+  }
+
+  sessionPath(sessionKey) {
+    const path = `/review/sessions/${encodeURIComponent(sessionKey)}`;
+    const filter = this.getDisplayFilter();
+    return filter ? `${path}?${new URLSearchParams(filter)}` : path;
   }
 
   async selectSession(sessionKey, autoplay = false, timestampNs = null) {
@@ -147,7 +197,7 @@ export class ReviewController {
       this.video.currentTime = 0;
     }
     this.onSessionLoading(sessionKey);
-    const loaded = await this.api(`/review/sessions/${encodeURIComponent(sessionKey)}`);
+    const loaded = await this.api(this.sessionPath(sessionKey));
     if (version !== this.selectionVersion) return null;
     this.session = loaded;
     const frames = this.session.camera_frames || [];
@@ -160,7 +210,13 @@ export class ReviewController {
     if (autoplay && this.mode === 'review' && !this.autoplayed && this.video) {
       this.autoplayed = true;
       await this.video.play();
+      if (version !== this.selectionVersion) return null;
       this.startPlaybackSync();
+    }
+    if (this.baselineEnabled) {
+      await this._loadBaseline(this.session);
+      if (version !== this.selectionVersion) return null;
+      this.onBaseline();
     }
     for (const modelId of this.enabledModels) {
       if (version !== this.selectionVersion) return null;
@@ -188,7 +244,7 @@ export class ReviewController {
     if (!this.session || this.mode !== 'review') return;
     const selectionVersion = this.selectionVersion;
     const waveformVersion = ++this.waveformVersion;
-    const loaded = await this.api(`/review/sessions/${encodeURIComponent(this.sessionKey)}`);
+    const loaded = await this.api(this.sessionPath(this.sessionKey));
     if (
       selectionVersion !== this.selectionVersion
       || waveformVersion !== this.waveformVersion
@@ -199,38 +255,41 @@ export class ReviewController {
     this.onPlayhead(this.playheadNs, this.session);
   }
 
+  anchorPlaybackClock(playing) {
+    this.playbackClock = playing ? {
+      mediaTime: this.video.currentTime,
+      startedMs: this.monotonicNow(),
+      rate: this.video.playbackRate,
+    } : null;
+  }
+
+  playbackMediaTime() {
+    if (!this.playbackClock || this.video.paused || this.video.seeking) return this.video.currentTime;
+    const { mediaTime, startedMs, rate } = this.playbackClock;
+    return mediaTime + (this.monotonicNow() - startedMs) / 1000 * rate;
+  }
+
   syncFromVideo() {
     if (this.mode !== 'review' || !this.video || !this.session || this.pendingSeekNs !== null) return;
     const timestamp = timestampForMediaTime(
       this.session.camera_frames,
-      this.video.currentTime,
+      this.playbackMediaTime(),
       this.video.duration,
     );
     if (timestamp !== null) this.setPlayhead(timestamp);
   }
 
-  _playbackTick() {
-    this.playbackFrameId = null;
-    if (this.mode !== 'review' || !this.video || this.video.paused) return;
-    this.syncFromVideo();
-    this.startPlaybackSync();
-  }
-
   startPlaybackSync() {
     if (
-      this.playbackFrameId !== null
-      || this.mode !== 'review'
+      this.mode !== 'review'
       || !this.video
       || this.video.paused
     ) return;
-    const frameId = this.requestFrame(this._playbackTick);
-    if (frameId !== null && frameId !== undefined) this.playbackFrameId = frameId;
+    this.playbackLoop.start();
   }
 
   stopPlaybackSync() {
-    if (this.playbackFrameId === null) return;
-    this.cancelFrame(this.playbackFrameId);
-    this.playbackFrameId = null;
+    this.playbackLoop.stop();
   }
 
   setPlayhead(timestampNs) {
@@ -271,6 +330,26 @@ export class ReviewController {
       this.stopPlaybackSync();
       this.video.pause();
     }
+  }
+
+  baselineSamples() {
+    return this.session?.plugin_timelines?.baseline
+      ?? this.baselineCache.get(this.sessionKey)
+      ?? [];
+  }
+
+  async _loadBaseline(session) {
+    const key = session.session_key;
+    if (session.plugin_timelines?.baseline !== undefined || this.baselineCache.has(key)) return;
+    this.baselineCache.set(key, await this.api(
+      `/review/sessions/${encodeURIComponent(key)}/baseline`,
+    ));
+  }
+
+  async setBaselineEnabled(enabled) {
+    this.baselineEnabled = enabled;
+    if (enabled && this.session) await this._loadBaseline(this.session);
+    this.onBaseline();
   }
 
   async _loadReplay(modelId) {

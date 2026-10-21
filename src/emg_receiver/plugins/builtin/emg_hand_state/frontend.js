@@ -1,7 +1,7 @@
 import {
   createCategoricalTimeline,
   normalizePrediction,
-} from '/static/plugin_chart.js?v=20261019-3';
+} from '/static/plugin_chart.js';
 
 const PALETTE = {
   PAPER: '#4D96FF',

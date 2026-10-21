@@ -14,6 +14,7 @@ warnings.filterwarnings(
 
 from fastapi.testclient import TestClient
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 from emg_receiver.app import (
     RuntimeServices,
     _supervise_plugin,
@@ -58,7 +59,7 @@ class FakeReceiver:
         return self.time_sync.fit()
 
     async def scan(self):
-        return [DeviceInfo(id="uuid", name="EXG_34DA4082", rssi=-42)]
+        return [DeviceInfo(id="uuid", name=DEFAULT_DEVICE_NAME, rssi=-42)]
 
     async def connect(self, target=None):
         self.connected_target = target
@@ -256,7 +257,7 @@ class ApiTests(unittest.TestCase):
             waveform=FakeWaveform(),
             plugins=self.plugins,
             sessions=self.sessions,
-            settings={"device_name": "EXG_34DA4082", "channels": [0]},
+            settings={"device_name": DEFAULT_DEVICE_NAME, "channels": [0]},
             settings_store=ConfigStore(Path(self.temp.name) / "settings.yaml"),
         )
         self.services = services
@@ -265,6 +266,15 @@ class ApiTests(unittest.TestCase):
     def tearDown(self):
         self.client.close()
         self.temp.cleanup()
+
+    def close_websocket(self, websocket, stream):
+        websocket.close()
+
+        async def wait_for_unsubscribe():
+            while self.bus.has_subscribers(stream):
+                await asyncio.sleep(0)
+
+        websocket.portal.call(asyncio.wait_for, wait_for_unsubscribe(), 1)
 
     def test_state_and_ble_control_use_versioned_routes(self):
         state = self.client.get("/api/v1/state").json()
@@ -407,6 +417,7 @@ class ApiTests(unittest.TestCase):
             event = websocket.receive_json()
             self.assertEqual(event["type"], "plugin.result.detector")
             self.assertEqual(event["payload"]["state"], "FIST")
+            self.close_websocket(websocket, "receiver.status")
 
     def test_websocket_ignores_binary_internal_streams(self):
         with self.client.websocket_connect(
@@ -429,6 +440,8 @@ class ApiTests(unittest.TestCase):
             event = websocket.receive_json()
 
             self.assertEqual(event["type"], "plugin.result.detector")
+
+            self.close_websocket(websocket, "receiver.status")
 
     def test_waveform_websocket_sends_hello_then_incremental_binary_frames(self):
         exg_batch = ExgBatch(
@@ -453,7 +466,9 @@ class ApiTests(unittest.TestCase):
         ) as websocket:
             hello = websocket.receive_json()
             self.assertEqual(hello["type"], "hello")
-            self.assertEqual(hello["capacities"], {"exg": 1250, "acc": 250})
+            self.assertEqual(hello["capacities"], {"exg": 1250})
+            self.assertNotIn("acc_sample_rate", hello)
+            self.assertFalse(self.bus.has_subscribers("waveform.acc"))
 
             self.bus.publish(
                 "waveform.exg",
@@ -469,11 +484,16 @@ class ApiTests(unittest.TestCase):
                 "waveform.acc",
                 IndexedAccBatch(20, acc_batch, 1_800_000_000_020_000_000),
             )
-            acc_frame = websocket.receive_bytes()
-            self.assertEqual(
-                HEADER.unpack_from(acc_frame),
-                (b"EWV1", 2, 0, 2, 1, 50, 0, 20, 1_800_000_000_020_000_000),
+            self.bus.publish(
+                "waveform.exg",
+                IndexedExgBatch(102, exg_batch, 1_800_000_000_020_000_000),
             )
+            next_exg_frame = websocket.receive_bytes()
+            self.assertEqual(
+                HEADER.unpack_from(next_exg_frame),
+                (b"EWV1", 1, 1, 2, 1, 250, 0, 102, 1_800_000_000_020_000_000),
+            )
+            self.close_websocket(websocket, "waveform.exg")
 
     def test_waveform_websocket_resets_after_live_filter_change(self):
         with self.client.websocket_connect(
@@ -495,6 +515,7 @@ class ApiTests(unittest.TestCase):
                 "low_hz": 20.0,
                 "high_hz": 100.0,
             })
+            self.close_websocket(websocket, "waveform.exg")
 
         self.assertFalse(self.bus.has_subscribers("waveform.exg"))
         self.assertFalse(self.bus.has_subscribers("waveform.acc"))
@@ -515,6 +536,36 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertEqual(self.services.settings["channels"], [0])
         self.assertFalse((Path(self.temp.name) / "settings.yaml").exists())
+
+    def test_camera_label_mode_persists_applies_to_running_body_and_locks_during_recording(self):
+        from emg_receiver.body_labels import BEND_KNEE_TO_STAND, DEFAULT_LABEL_MODE
+
+        applied = []
+        self.plugins.running_recording_plugins = lambda: ((
+            SimpleNamespace(id="mediapipe_body_state"), SimpleNamespace(set_label_mode=applied.append),
+        ),)
+        settings = {"mediapipe_body_state": {"confidence": 0.7, "label_mode": BEND_KNEE_TO_STAND}}
+        response = self.client.patch("/api/v1/settings", json={"plugin_settings": settings})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(applied, [BEND_KNEE_TO_STAND])
+        saved = ConfigStore(Path(self.temp.name) / "settings.yaml").load(defaults={})
+        self.assertEqual(saved["plugin_settings"], settings)
+        modes = self.client.get("/api/v1/state").json()["camera_label_modes"]
+        self.assertEqual({mode["id"] for mode in modes}, {DEFAULT_LABEL_MODE, BEND_KNEE_TO_STAND})
+        original = (Path(self.temp.name) / "settings.yaml").read_bytes()
+        for invalid in ("unsupported", []):
+            rejected = self.client.patch("/api/v1/settings", json={"plugin_settings": {
+                "mediapipe_body_state": {"label_mode": invalid},
+            }})
+            self.assertEqual(rejected.status_code, 422)
+        self.assertEqual((Path(self.temp.name) / "settings.yaml").read_bytes(), original)
+        self.sessions.state = "recording"
+        locked = self.client.patch("/api/v1/settings", json={"plugin_settings": {
+            "mediapipe_body_state": {"label_mode": DEFAULT_LABEL_MODE},
+        }})
+        self.sessions.state = "idle"
+        self.assertEqual(locked.status_code, 409)
+        self.assertEqual(applied, [BEND_KNEE_TO_STAND])
 
     def test_channel_settings_apply_live_to_waveform_and_recording(self):
         response = self.client.patch("/api/v1/settings", json={"channels": [1, 3]})

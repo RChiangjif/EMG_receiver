@@ -4,7 +4,7 @@ import json
 import numpy as np
 
 from demo_model.preprocessing import preprocess_exg
-from emg_receiver.preprocessing_view import PreprocessingViewService
+from emg_receiver.preprocessing_view import PreprocessingViewService, _rolling_features
 from emg_receiver.review import ReviewService
 from emg_receiver.web.waveform_stream import LivePreviewFilter
 from tests.web.test_review_api import _client, _write_session
@@ -42,7 +42,7 @@ def write_angles(session):
         writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         for frame_id, (offset, detected) in enumerate((
-            (-2 * SECOND_NS, True), (0, False), (3 * SECOND_NS, True),
+            (-SECOND_NS, True), (0, False), (4 * SECOND_NS, True),
         )):
             row = {"frame_id": frame_id, "timestamp_ns": EPOCH_NS + offset}
             if detected:
@@ -56,7 +56,7 @@ def write_angles(session):
 
 def test_aligned_windows_use_saved_onsets_exact_bounds_and_original_pose_timestamps(tmp_path):
     session = _write_session(tmp_path, "demo(walking)", "completed", EPOCH_NS)
-    offsets = [-2 * SECOND_NS - 1, -2 * SECOND_NS, 0, 3 * SECOND_NS, 3 * SECOND_NS + 1]
+    offsets = [-SECOND_NS - 1, -SECOND_NS, 0, 4 * SECOND_NS, 4 * SECOND_NS + 1]
     values = np.arange(20, dtype=float).reshape(4, 5)
     samples = write_samples(session, offsets, values)
     write_rises(session, [0])
@@ -66,25 +66,34 @@ def test_aligned_windows_use_saved_onsets_exact_bounds_and_original_pose_timesta
     with _client(tmp_path) as client:
         catalog = client.get("/api/v1/preprocessing/sessions").json()
         response = client.get("/api/v1/preprocessing/sessions/demo(walking)?pipeline=raw")
+        camera = client.get("/api/v1/review/sessions/demo(walking)/camera").json()
+        review = client.get("/api/v1/review/sessions/demo(walking)").json()
 
     assert catalog[0]["rise_count"] == 1
     assert response.status_code == 200
+    assert camera["camera_frames"] == review["camera_frames"]
+    assert camera["body_timeline"] == review["body_timeline"]
+    assert "exg" not in camera
     payload = response.json()
-    assert (payload["start_seconds"], payload["end_seconds"]) == (-2, 3)
+    assert (payload["start_seconds"], payload["end_seconds"]) == (-1, 4)
+    assert payload["feature_window_seconds"] == 0.1
+    assert payload["feature_window_samples"] == 25
     window, = payload["windows"]
     assert window["timestamp_ns"] == str(EPOCH_NS)
-    assert window["time_s"] == [-2.0, 0.0, 3.0]
-    assert window["hip_time_s"] == [-2.0, 0.0, 3.0]
+    assert window["time_s"] == [-1.0, 0.0, 4.0]
+    assert window["hip_time_s"] == [-1.0, 0.0, 4.0]
     assert window["hip_angle"] == [90.0, None, 90.0]
     for index, channel in enumerate(CHANNELS):
         assert window["channels"][channel] == values[index, 1:4].tolist()
+        for feature in ("mav", "rms", "rmc"):
+            assert window["features"][feature][channel] == [None, None, None]
     assert all(path.read_bytes() == content for path, content in original.items())
     assert samples.is_file()
 
 
 def test_processing_uses_full_session_history_and_existing_algorithms_before_slicing(tmp_path):
     session = _write_session(tmp_path, "demo", "completed", EPOCH_NS)
-    offsets = np.arange(2251) * 4_000_000
+    offsets = np.arange(2501) * 4_000_000
     rng = np.random.default_rng(19)
     values = rng.normal(size=(4, len(offsets)))
     write_samples(session, offsets, values)
@@ -92,20 +101,55 @@ def test_processing_uses_full_session_history_and_existing_algorithms_before_sli
     service = PreprocessingViewService(ReviewService(tmp_path))
     counters = np.arange(len(offsets)) % 250 + 1
 
-    for pipeline in ("display_bandpass", "model"):
+    for pipeline in ("raw", "display_bandpass", "model"):
         result = service.load_session("demo", pipeline=pipeline, low_hz=10, high_hz=90)
         window, = result["windows"]
-        expected = (
-            LivePreviewFilter(sample_rate=250, channel_count=4, low_hz=10, high_hz=90).process(values)
-            if pipeline == "display_bandpass" else preprocess_exg(values, counters)
-        )
-        visible = (offsets >= 4 * SECOND_NS) & (offsets <= 9 * SECOND_NS)
+        expected = values
+        if pipeline == "display_bandpass":
+            expected = LivePreviewFilter(sample_rate=250, channel_count=4, low_hz=10, high_hz=90).process(values)
+        elif pipeline == "model":
+            expected = preprocess_exg(values, counters)
+        history = np.lib.stride_tricks.sliding_window_view(expected, 25, axis=1)
+        feature_values = {
+            "mav": np.mean(np.abs(history), axis=-1),
+            "rms": np.sqrt(np.mean(history ** 2, axis=-1)),
+            "rmc": np.cbrt(np.mean(np.abs(history) ** 3, axis=-1)),
+        }
+        visible = (offsets >= 5 * SECOND_NS) & (offsets <= 10 * SECOND_NS)
         for index, channel in enumerate(CHANNELS):
             actual = np.asarray([np.nan if value is None else value for value in window["channels"][channel]])
             np.testing.assert_allclose(actual, expected[index, visible], equal_nan=True)
-        assert window["time_s"][0] == -2
-        assert window["time_s"][-1] == 3
+            for name, feature in feature_values.items():
+                full = np.pad(feature[index], (24, 0), constant_values=np.nan)
+                actual_feature = np.asarray([
+                    np.nan if value is None else value for value in window["features"][name][channel]
+                ])
+                np.testing.assert_allclose(actual_feature, full[visible], equal_nan=True, atol=1e-12)
+        assert window["time_s"][0] == -1
+        assert window["time_s"][-1] == 4
         json.dumps(result, allow_nan=False)
+
+
+def test_statistics_preserve_amplitude_and_leave_incomplete_windows_blank():
+    values = np.asarray([
+        np.full(80, 0.0002),
+        np.tile([-0.0001, 0.0003], 40),
+        np.full(80, -0.0002),
+        np.linspace(-0.0003, 0.0003, 80),
+    ])
+    values[3, 30] = np.nan
+    features = _rolling_features(values)
+    history = np.lib.stride_tricks.sliding_window_view(values, 25, axis=1)
+    expected = {
+        "mav": np.mean(np.abs(history), axis=-1),
+        "rms": np.sqrt(np.mean(history ** 2, axis=-1)),
+        "rmc": np.cbrt(np.mean(np.abs(history) ** 3, axis=-1)),
+    }
+    for name, statistic in features.items():
+        assert np.isnan(statistic[:, :24]).all()
+        np.testing.assert_allclose(statistic[:, 24:], expected[name], equal_nan=True, atol=1e-11)
+        assert np.isnan(statistic[3, 30:55]).all()
+        assert np.isfinite(statistic[3, 55])
 
 
 def test_empty_event_csv_keeps_session_visible_without_inventing_rises(tmp_path):
@@ -119,3 +163,50 @@ def test_empty_event_csv_keeps_session_visible_without_inventing_rises(tmp_path)
     assert [(item["session_key"], item["rise_count"]) for item in catalog] == [("walking", 0)]
     assert payload["windows"] == []
     assert invalid.status_code == 422
+
+
+def test_delete_one_label_persists_counts_and_preserves_recorded_sources(tmp_path):
+    session = _write_session(tmp_path, "demo", "completed", EPOCH_NS)
+    write_samples(session, np.arange(40) * 4_000_000, np.ones((4, 40)))
+    write_rises(session, [0, 40_000_000])
+    summary = session / "plugins/mediapipe_body_state/summary.json"
+    summary.write_text(json.dumps({"sit_to_stand_count": 2, "other": "kept"}))
+    original = {path: path.read_bytes() for path in session.rglob("*") if path.is_file()}
+    with _client(tmp_path) as client:
+        stale = client.delete(f"/api/v1/preprocessing/sessions/demo/labels/1?timestamp_ns={EPOCH_NS + 1}")
+        assert stale.status_code == 409
+        assert all(path.read_bytes() == content for path, content in original.items())
+        response = client.delete(f"/api/v1/preprocessing/sessions/demo/labels/1?timestamp_ns={EPOCH_NS}")
+        assert response.status_code == 200
+        assert response.json()["remaining_count"] == 1
+        remaining, = client.get("/api/v1/preprocessing/sessions/demo").json()["windows"]
+        assert remaining["event_index"] == 1
+        assert remaining["timestamp_ns"] == str(EPOCH_NS + 40_000_000)
+        assert client.get("/api/v1/preprocessing/sessions").json()[0]["rise_count"] == 1
+        assert client.delete(f"/api/v1/preprocessing/sessions/demo/labels/1?timestamp_ns={EPOCH_NS}").status_code == 409
+        assert client.delete(f"/api/v1/preprocessing/sessions/demo/labels/9?timestamp_ns={EPOCH_NS}").status_code == 404
+        assert client.delete(f"/api/v1/preprocessing/sessions/demo/labels/1?timestamp_ns={EPOCH_NS + 40_000_000}").status_code == 200
+        assert client.get("/api/v1/preprocessing/sessions/demo").json()["windows"] == []
+    mutable = {session / "session.json", session / "sit_to_stand.csv", summary}
+    assert all(path.read_bytes() == content for path, content in original.items() if path not in mutable)
+    assert json.loads(summary.read_text()) == {"sit_to_stand_count": 0, "other": "kept"}
+
+
+def test_duplicate_onsets_delete_only_the_selected_transition(tmp_path, monkeypatch):
+    from demo_model.labels import PoseObservation
+    session = _write_session(tmp_path, "duplicate", "completed", EPOCH_NS)
+    write_rises(session, [0, 0])
+    observations = [
+        PoseObservation(EPOCH_NS, "SITTING", 90, 60),
+        PoseObservation(EPOCH_NS + 100_000_000, "STANDING", 180, 80),
+        PoseObservation(EPOCH_NS + 200_000_000, "SITTING", 90, 90),
+        PoseObservation(EPOCH_NS + 300_000_000, "STANDING", 180, 100),
+    ]
+    monkeypatch.setattr("emg_receiver.preprocessing_view.read_pose_observations", lambda *_: observations)
+    service = PreprocessingViewService(ReviewService(tmp_path))
+    assert service.delete_label("duplicate", 2, EPOCH_NS)["remaining_count"] == 1
+    manifest = json.loads((session / "session.json").read_text())
+    assert manifest["deleted_labels"] == [{"timestamp_ns": str(EPOCH_NS), "transition_ns": str(EPOCH_NS + 300_000_000)}]
+    assert service.delete_label("duplicate", 1, EPOCH_NS)["remaining_count"] == 0
+    manifest = json.loads((session / "session.json").read_text())
+    assert manifest["deleted_labels"][1]["transition_ns"] == str(EPOCH_NS + 100_000_000)

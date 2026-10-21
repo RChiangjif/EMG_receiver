@@ -1,10 +1,12 @@
 """PC-side clock alignment for the TS01 / SY01 / SR01 protocol."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from pathlib import Path
 
 import yaml
+
+from .protocol import EXG_COUNTER_MODULUS
 
 
 TICK_BITS = 24
@@ -12,6 +14,7 @@ TICK_MODULUS = 1 << TICK_BITS
 HALF_WRAP = TICK_MODULUS // 2
 NOMINAL_TICK_HZ = 32768
 NOMINAL_NS_PER_TICK = 1_000_000_000 / NOMINAL_TICK_HZ
+HOST_SAMPLE_COUNTER = "host_sample_counter"
 
 
 class AmbiguousTickGap(ValueError):
@@ -232,6 +235,33 @@ class PacketClockEstimator:
             nominal_ns_per_tick,
             "packet_arrival",
         )
+
+
+class SampleCounterClock:
+    """Use unwrapped legacy sample counters and PC packet arrival times."""
+
+    def __init__(self, sample_rate: int):
+        self.packet_clock = PacketClockEstimator(sample_rate)
+        self.reset()
+
+    def reset(self) -> None:
+        self.last_counter: int | None = None
+        self.sample_index = 0
+        self.packet_clock.reset()
+
+    def expand(self, counters, received_perf_ns: int) -> list[int]:
+        indices = []
+        for counter in counters:
+            counter = int(counter)
+            if self.last_counter is not None:
+                self.sample_index += (counter - self.last_counter) % EXG_COUNTER_MODULUS
+            indices.append(self.sample_index)
+            self.last_counter = counter
+        self.packet_clock.add(indices[-1], received_perf_ns)
+        return indices
+
+    def fit(self) -> ClockFit:
+        return replace(self.packet_clock.fit(), source=HOST_SAMPLE_COUNTER)
 
 
 def anchor_epoch_ns(epoch_ns, perf_counter_ns, target_perf_ns):

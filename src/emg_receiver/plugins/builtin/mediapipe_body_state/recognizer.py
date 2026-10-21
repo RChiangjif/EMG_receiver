@@ -4,17 +4,7 @@ import math
 from pathlib import Path
 
 from .plugin import BodyStateObservation
-
-
-STANDING_KNEE_ANGLE_DEGREES = 135.0
-
-
-def body_state_from_knee_angle(knee_angle: float) -> str:
-    return (
-        "STANDING"
-        if knee_angle >= STANDING_KNEE_ANGLE_DEGREES
-        else "SITTING"
-    )
+from emg_receiver.body_labels import STANDING_KNEE_ANGLE_DEGREES, body_state_from_knee_angle
 
 
 def _knee_angle(hip, knee, ankle) -> float:
@@ -50,10 +40,11 @@ def observation_from_result(
         return BodyStateObservation(timestamp_ms, 0)
     landmarks = result.pose_landmarks[0]
     world = result.pose_world_landmarks[0]
-    knee_angle = sum(
+    knee_angles = tuple(
         _knee_angle(world[hip], world[knee], world[ankle])
         for hip, knee, ankle in ((23, 25, 27), (24, 26, 28))
-    ) / 2
+    )
+    knee_angle = sum(knee_angles) / 2
     hip_angle = sum(
         _knee_angle(world[shoulder], world[hip], world[knee])
         for shoulder, hip, knee in ((11, 23, 25), (12, 24, 26))
@@ -64,6 +55,8 @@ def observation_from_result(
         state=body_state_from_knee_angle(knee_angle),
         pose_detected=True,
         knee_angle=knee_angle,
+        left_knee_angle=knee_angles[0],
+        right_knee_angle=knee_angles[1],
         hip_angle=hip_angle,
         landmarks_xyz=tuple(
             coordinate

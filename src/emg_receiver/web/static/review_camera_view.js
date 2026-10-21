@@ -1,5 +1,5 @@
-export function createReviewCameraView({ body, button }) {
-  let visible = false;
+export function createReviewCameraView({ body, button, visible: initialVisible = false }) {
+  let visible = initialVisible;
 
   function render() {
     body.classList.toggle('review-camera-video-visible', visible);
@@ -9,6 +9,7 @@ export function createReviewCameraView({ body, button }) {
 
   render();
   return {
+    get visible() { return visible; },
     toggle() {
       visible = !visible;
       render();

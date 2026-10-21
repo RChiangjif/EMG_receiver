@@ -7,10 +7,12 @@ from emg_receiver.core.models import AccBatch, ExgBatch
 from emg_receiver.core.protocol import (
     AccDataFrame,
     DataFrame,
+    LegacyDataFrame,
     NUSStreamParser,
     SyncResponse,
     decode_data_frame,
     decode_legacy_acc_frame,
+    decode_legacy_exg_frame,
 )
 
 
@@ -105,11 +107,44 @@ class StreamParserTests(unittest.TestCase):
         messages = parser.feed(frame[100:], 20)
 
         self.assertEqual(len(messages), 1)
-        self.assertIsInstance(messages[0], AccDataFrame)
+        self.assertIsInstance(messages[0], LegacyDataFrame)
         np.testing.assert_array_equal(
             decode_legacy_acc_frame(messages[0].payload),
             np.array([[-1, 2, 3], [101, 102, 103], [-999, 0, 999]]),
         )
+
+    def test_legacy_exg_decodes_signed_voltage_and_counter_wrap_like_ts01(self):
+        frame = bytearray(combined_acc_frame())
+        codes = [-8_388_608, -1, 0, 1, 8_388_607] + [123] * 8
+        for channel in range(4):
+            for sample, code in enumerate(codes):
+                offset = 20 + channel * 52 + sample * 4
+                frame[offset:offset + 3] = (code & 0xFFFFFF).to_bytes(3, "little")
+                frame[offset + 3] = (245 + sample) % 250 + 1
+        legacy_counters, legacy_channels = decode_legacy_exg_frame(bytes(frame))
+        frame[2:6] = b"TS01"
+        frame[6:10] = (1000).to_bytes(4, "little")
+        frame[10:14] = (2572).to_bytes(4, "little")
+        synced = decode_data_frame(bytes(frame))
+        np.testing.assert_array_equal(legacy_counters, synced.counters)
+        np.testing.assert_allclose(legacy_channels, synced.channels)
+        np.testing.assert_allclose(legacy_channels[0], np.asarray(codes) * 4.5 / 24 / 2**23)
+
+    def test_full_legacy_frame_is_not_split_when_its_first_adc_bytes_match_acc_trailer(self):
+        frame = bytearray(combined_acc_frame())
+        frame[20:22] = b"\xef\xbe"
+        messages = NUSStreamParser().feed(bytes(frame), 20)
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], LegacyDataFrame)
+
+    def test_malformed_legacy_channel_counters_remain_rejected(self):
+        frame = bytearray(combined_acc_frame())
+        for channel in range(4):
+            for sample in range(13):
+                frame[20 + channel * 52 + sample * 4 + 3] = sample + 1
+        frame[20 + 52 + 3] = 20
+        with self.assertRaisesRegex(ValueError, "counters disagree"):
+            decode_legacy_exg_frame(bytes(frame))
 
     def test_fragmented_and_coalesced_messages_keep_order(self):
         parser = NUSStreamParser()

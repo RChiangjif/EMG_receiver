@@ -17,6 +17,29 @@ from emg_receiver.plugins.builtin.mediapipe_body_state.recognizer import (
 )
 
 
+def test_deletion_matches_transition_when_recorded_and_review_onsets_differ():
+    from demo_model.labels import apply_label_deletions, recorded_label_transitions
+    from emg_receiver.body_labels import DEFAULT_LABEL_MODE
+
+    values = [
+        PoseObservation(0, "SITTING", 90, 0),
+        PoseObservation(200_000_000, "SITTING", 90, 20),
+        PoseObservation(500_000_000, "SITTING", 90, 60),
+        PoseObservation(1_100_000_000, "STANDING", 180, 100),
+        PoseObservation(2_200_000_000, "STANDING", 180, 180),
+    ]
+    assert recorded_label_transitions(values, DEFAULT_LABEL_MODE) == [(500_000_000, 1_100_000_000)]
+    labels = derive_rise_labels(values)
+    assert labels.rise_timestamps_ns == (200_000_000,)
+    assert apply_label_deletions(labels, {}).rise_timestamps_ns == labels.rise_timestamps_ns
+    edited = apply_label_deletions(labels, {"deleted_labels": [{
+        "timestamp_ns": "500000000", "transition_ns": "1100000000",
+    }]})
+    assert edited.rise_timestamps_ns == ()
+    assert edited.valid_transition_ns == ()
+    assert edited.posture_change_ns == labels.posture_change_ns
+
+
 SECOND = 1_000_000_000
 
 

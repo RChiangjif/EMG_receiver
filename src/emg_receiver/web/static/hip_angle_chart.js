@@ -2,7 +2,7 @@ import {
   hipAngleTimelineGeometry,
   nearestFrameIndex,
   timelineX,
-} from './review_timeline.js?v=20261019-2';
+} from './review_timeline.js';
 
 export function createHipAngleChart({ root, title = 'HIP ANGLE', nowMs = () => Date.now(), animate = true }) {
   const document = root.ownerDocument;
@@ -28,6 +28,34 @@ export function createHipAngleChart({ root, title = 'HIP ANGLE', nowMs = () => D
   let frameId = null;
   let destroyed = false;
 
+  const background = document.createElement('canvas');
+  let backgroundKey = null;
+
+  function drawBackground(context, width, height, ratio, review, range, left, right, top, bottom) {
+    context.fillStyle = '#151a20';
+    context.fillRect(0, 0, width, height);
+    context.font = `${15 * ratio}px ui-monospace, monospace`;
+    context.lineWidth = ratio;
+    context.strokeStyle = '#303a45';
+    context.fillStyle = '#8d98a3';
+    for (const angle of [0, 90, 180]) {
+      const y = top + (1 - angle / 180) * range.height;
+      context.beginPath(); context.moveTo(left, y); context.lineTo(right, y); context.stroke();
+      context.fillText(String(angle), 12 * ratio, y + 3 * ratio);
+    }
+    context.fillText('ANGLE (°)', 7 * ratio, 15 * ratio);
+    const ticks = review ? [-2.5, -1, 0, 1, 2.5] : [-5, -4, -3, -2, -1, 0];
+    for (const seconds of ticks) {
+      const x = left + (seconds + (review ? 2.5 : 5)) / 5 * range.width;
+      context.beginPath(); context.moveTo(x, top); context.lineTo(x, bottom); context.stroke();
+      context.textAlign = seconds === ticks.at(-1) ? 'right' : 'center';
+      context.fillText(`${seconds > 0 ? '+' : ''}${seconds}`, x, bottom + 18 * ratio);
+    }
+    context.textAlign = 'center';
+    context.fillText('t (s)', left + range.width / 2, height - 3 * ratio);
+    context.textAlign = 'left';
+  }
+
   function draw() {
     if (destroyed) return;
     const ratio = view.devicePixelRatio || 1;
@@ -51,30 +79,14 @@ export function createHipAngleChart({ root, title = 'HIP ANGLE', nowMs = () => D
       height: bottom - top,
     };
     context.clearRect(0, 0, width, height);
-    context.fillStyle = '#151a20';
-    context.fillRect(0, 0, width, height);
-    context.font = `${15 * ratio}px ui-monospace, monospace`;
-    context.lineWidth = ratio;
-    context.strokeStyle = '#303a45';
-    context.fillStyle = '#8d98a3';
-    for (const angle of [0, 90, 180]) {
-      const y = top + (1 - angle / 180) * range.height;
-      context.beginPath(); context.moveTo(left, y); context.lineTo(right, y); context.stroke();
-      context.fillText(String(angle), 12 * ratio, y + 3 * ratio);
+    const key = `${width}:${height}:${ratio}:${review}`;
+    if (backgroundKey !== key) {
+      background.width = width;
+      background.height = height;
+      drawBackground(background.getContext('2d'), width, height, ratio, review, range, left, right, top, bottom);
+      backgroundKey = key;
     }
-    context.fillText('ANGLE (°)', 7 * ratio, 15 * ratio);
-    const ticks = review ? [-2.5, -1, 0, 1, 2.5] : [-5, -4, -3, -2, -1, 0];
-    const originNs = review ? playheadNs : endNs;
-    for (const seconds of ticks) {
-      const timestampNs = originNs + seconds * 1_000_000_000;
-      const x = left + timelineX(timestampNs, range);
-      context.beginPath(); context.moveTo(x, top); context.lineTo(x, bottom); context.stroke();
-      context.textAlign = seconds === ticks.at(-1) ? 'right' : 'center';
-      context.fillText(`${seconds > 0 ? '+' : ''}${seconds}`, x, bottom + 18 * ratio);
-    }
-    context.textAlign = 'center';
-    context.fillText('t (s)', left + range.width / 2, height - 3 * ratio);
-    context.textAlign = 'left';
+    context.drawImage(background, 0, 0);
     context.strokeStyle = '#65a7ff';
     context.lineWidth = 2 * ratio;
     for (const segment of hipAngleTimelineGeometry(samples, range)) {

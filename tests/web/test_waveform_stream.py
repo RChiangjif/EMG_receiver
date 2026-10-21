@@ -5,16 +5,13 @@ import numpy as np
 from scipy.signal import sosfilt, sosfilt_zi
 
 from emg_receiver.core.models import (
-    AccBatch,
     ExgBatch,
-    IndexedAccBatch,
     IndexedExgBatch,
 )
 from emg_receiver.web.waveform_stream import (
     HEADER,
     LivePreviewFilter,
     LiveWaveformEncoder,
-    encode_acc_frame,
     encode_exg_frame,
 )
 
@@ -60,16 +57,8 @@ class WaveformFrameCodecTests(unittest.TestCase):
             sample_rate=250,
             first_sample_index=13,
         )
-        acc = encode_acc_frame(
-            np.zeros((3, 3), dtype=np.int16),
-            sequence=2,
-            sample_rate=50,
-            first_sample_index=0,
-        )
-
         self.assertEqual(len(one_channel), 32 + 13 * 4)
         self.assertEqual(len(two_channels), 32 + 2 * 13 * 4)
-        self.assertEqual(len(acc), 32 + 3 * 3 * 2)
 
     def test_exg_frame_has_fixed_header_and_channel_major_float32_payload(self):
         values = np.array([[1.25, -2.5], [3.5, 4.75]], dtype=np.float64)
@@ -92,25 +81,6 @@ class WaveformFrameCodecTests(unittest.TestCase):
             [1.25, -2.5, 3.5, 4.75],
         )
 
-    def test_acc_frame_has_xyz_channel_major_int16_payload(self):
-        axes = np.array([[1, -2], [300, -400], [5, 6]], dtype=np.int16)
-
-        frame = encode_acc_frame(
-            axes,
-            sequence=8,
-            sample_rate=50,
-            first_sample_index=99,
-        )
-
-        self.assertEqual(
-            HEADER.unpack_from(frame),
-            (b"EWV1", 2, 0, 2, 8, 50, 0, 99, 0),
-        )
-        self.assertEqual(
-            np.frombuffer(frame, dtype="<i2", offset=32).tolist(),
-            [1, -2, 300, -400, 5, 6],
-        )
-
     def test_codec_rejects_values_that_do_not_fit_the_protocol(self):
         with self.assertRaisesRegex(ValueError, "channel"):
             encode_exg_frame(
@@ -129,15 +99,17 @@ class WaveformFrameCodecTests(unittest.TestCase):
                 first_sample_index=0,
             )
         with self.assertRaisesRegex(ValueError, "sample count"):
-            encode_acc_frame(
-                np.zeros((3, 65_536), dtype=np.int16),
+            encode_exg_frame(
+                np.zeros((1, 65_536)),
+                channel_indices=(0,),
                 sequence=0,
                 sample_rate=50,
                 first_sample_index=0,
             )
         with self.assertRaisesRegex(ValueError, "sequence"):
-            encode_acc_frame(
-                np.zeros((3, 1), dtype=np.int16),
+            encode_exg_frame(
+                np.zeros((1, 1)),
+                channel_indices=(0,),
                 sequence=-1,
                 sample_rate=50,
                 first_sample_index=0,
@@ -245,10 +217,9 @@ class LiveWaveformEncoderTests(unittest.TestCase):
             ),
         )
 
-    def test_session_shares_sequence_and_describes_client_buffers(self):
+    def test_session_sequences_exg_and_describes_only_exg_buffers(self):
         encoder = LiveWaveformEncoder(
             sample_rate=250,
-            acc_sample_rate=50,
             channel_indices=(0, 2),
             apply_filter=False,
             low_hz=0.5,
@@ -256,23 +227,17 @@ class LiveWaveformEncoderTests(unittest.TestCase):
             window_seconds=5,
         )
         exg = encoder.encode_exg(self.exg())
-        acc = encoder.encode_acc(IndexedAccBatch(
-            10,
-            AccBatch(
-                axes=np.array([[1], [2], [3]], dtype=np.int16),
-                received_perf_ns=11,
-            ),
-        ))
+        next_exg = encoder.encode_exg(self.exg(52))
 
         self.assertEqual(HEADER.unpack_from(exg)[4], 0)
-        self.assertEqual(HEADER.unpack_from(acc)[4], 1)
-        self.assertEqual(encoder.hello()["capacities"], {"exg": 1250, "acc": 250})
+        self.assertEqual(HEADER.unpack_from(next_exg)[4], 1)
+        self.assertEqual(encoder.hello()["capacities"], {"exg": 1250})
+        self.assertNotIn("acc_sample_rate", encoder.hello())
         self.assertEqual(encoder.hello()["channels"], [0, 2])
 
     def test_encoder_preserves_indexed_batch_source_timestamp(self):
         encoder = LiveWaveformEncoder(
             sample_rate=250,
-            acc_sample_rate=50,
             channel_indices=(0,),
             apply_filter=False,
             low_hz=0.5,
@@ -295,7 +260,6 @@ class LiveWaveformEncoderTests(unittest.TestCase):
     def test_session_skips_exg_when_all_channels_are_disabled(self):
         encoder = LiveWaveformEncoder(
             sample_rate=250,
-            acc_sample_rate=50,
             channel_indices=(),
             apply_filter=False,
             low_hz=0.5,
@@ -307,7 +271,6 @@ class LiveWaveformEncoderTests(unittest.TestCase):
     def test_sequence_wraps_as_uint32(self):
         encoder = LiveWaveformEncoder(
             sample_rate=250,
-            acc_sample_rate=50,
             channel_indices=(0,),
             apply_filter=False,
             low_hz=0.5,

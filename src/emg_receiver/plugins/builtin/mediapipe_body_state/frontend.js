@@ -1,10 +1,11 @@
 import {
   createCategoricalTimeline,
   normalizePrediction,
-} from '/static/plugin_chart.js?v=20261019-3';
+} from '/static/plugin_chart.js';
 
 const PALETTE = {
   SITTING: '#4D6BFF',
+  BEND_KNEE: '#4D6BFF',
   STANDING: '#FF6B4A',
   UNKNOWN: '#6B7280',
 };

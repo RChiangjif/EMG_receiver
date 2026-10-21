@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from emg_receiver.plugins.base import PluginContext
+from emg_receiver.body_labels import BEND_KNEE_TO_STAND, DEFAULT_LABEL_MODE, LABEL_MODES, bent_knee_state
 from emg_receiver.recording.sit_to_stand import (
+    BendKneeToStandingDetector,
     SitToStandDetector,
     write_rise_timestamps_csv,
 )
@@ -37,6 +39,8 @@ class BodyStateObservation:
     pose_landmarks: tuple[float, ...] = ()
     pose_world_landmarks: tuple[float, ...] = ()
     hip_angle: float | None = None
+    left_knee_angle: float | None = None
+    right_knee_angle: float | None = None
 
     def as_payload(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -66,9 +70,14 @@ class MediaPipeBodyStatePlugin:
         self._recording_session = None
         self._active_frame = None
         self._active_completion: asyncio.Future[None] | None = None
+        self._label_mode = DEFAULT_LABEL_MODE
+
+    def set_label_mode(self, label_mode: str) -> None:
+        self._label_mode = label_mode
 
     async def start(self, context: PluginContext) -> None:
         self._context = context
+        self.set_label_mode(context.settings.get("label_mode", DEFAULT_LABEL_MODE))
         if self._recognizer_factory is None:
             from .recognizer import create_recognizer
 
@@ -103,7 +112,9 @@ class MediaPipeBodyStatePlugin:
         self._summary_temp = directory / "summary.json.tmp"
         self._sit_to_stand_count = 0
         self._previous_recorded_state = None
-        self._rise_detector = SitToStandDetector()
+        self._rise_detector = (
+            BendKneeToStandingDetector() if self._label_mode == BEND_KNEE_TO_STAND else SitToStandDetector()
+        )
         self._rise_timestamps_ns.clear()
         self._output_file = self._output_temp.open("w", newline="", encoding="utf-8")
         self._writer = csv.writer(self._output_file)
@@ -137,7 +148,7 @@ class MediaPipeBodyStatePlugin:
         os.replace(self._output_temp, self._output_temp.with_name("predictions.csv"))
         with self._summary_temp.open("w", encoding="utf-8") as output:
             json.dump(
-                {"sit_to_stand_count": self._sit_to_stand_count},
+                {LABEL_MODES[self._label_mode]["summary_key"]: self._sit_to_stand_count},
                 output,
                 ensure_ascii=False,
                 indent=2,
@@ -200,12 +211,17 @@ class MediaPipeBodyStatePlugin:
         return max(0, (frame.capture_perf_ns - self._started_perf_ns) // 1_000_000)
 
     def _emit_observation(self, frame, raw_observation) -> BodyStateObservation:
+        state, knee_angle = raw_observation.state, raw_observation.knee_angle
+        if self._label_mode == BEND_KNEE_TO_STAND:
+            state, knee_angle = bent_knee_state(raw_observation.left_knee_angle, raw_observation.right_knee_angle)
         observation = BodyStateObservation(
             frame_id=frame.frame_id,
             timestamp_ns=frame.capture_epoch_ns,
-            state=raw_observation.state,
+            state=state,
             pose_detected=raw_observation.pose_detected,
-            knee_angle=raw_observation.knee_angle,
+            knee_angle=knee_angle,
+            left_knee_angle=raw_observation.left_knee_angle,
+            right_knee_angle=raw_observation.right_knee_angle,
             landmarks_xyz=raw_observation.landmarks_xyz,
             pose_landmarks=raw_observation.pose_landmarks,
             pose_world_landmarks=raw_observation.pose_world_landmarks,
@@ -224,7 +240,7 @@ class MediaPipeBodyStatePlugin:
             if onset_ns is not None:
                 self._rise_timestamps_ns.append(onset_ns)
             if (
-                self._previous_recorded_state == "SITTING"
+                self._previous_recorded_state == LABEL_MODES[self._label_mode]["from_state"]
                 and observation.state == "STANDING"
             ):
                 self._sit_to_stand_count += 1

@@ -12,7 +12,7 @@ import time
 from typing import Any, Iterable
 
 from emg_receiver.core.models import ExgBatch
-from emg_receiver.core.time_sync import ClockFit, SyncObservation, anchor_epoch_ns
+from emg_receiver.core.time_sync import ClockFit, HOST_SAMPLE_COUNTER, SyncObservation, anchor_epoch_ns
 from emg_receiver.plugins.base import Plugin, PluginManifest
 
 
@@ -338,6 +338,8 @@ class SessionManager:
     ) -> None:
         assert self.active is not None
         payload = {
+            "synchronized": clock_fit.source == "sync",
+            "sensor_tick_kind": "sample_counter" if clock_fit.source == HOST_SAMPLE_COUNTER else "device_rtc",
             "fit": {
                 "ns_per_tick": clock_fit.ns_per_tick,
                 "tick_origin": clock_fit.tick_origin,

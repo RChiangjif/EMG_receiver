@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  EXG_CHANNELS, SIGNAL_COLORS, alignedGeometry, amplitudeRange, clippedSampleCount,
+  DEFAULT_EMG_RANGE, EXG_CHANNELS, SIGNAL_COLORS, alignedGeometry, amplitudeRange, clippedSampleCount,
   drawAlignedWaveform, zoomAmplitudeRange,
 } from '../../src/emg_receiver/web/static/aligned_waveform.js';
 
-test('the asymmetric five-second window puts the rise at 40 percent and keeps physical axes', () => {
-  const geometry = alignedGeometry(604, 200, [-2, 2]);
-  assert.equal(geometry.x(-2), geometry.left);
-  assert.equal(geometry.x(3), geometry.right);
-  assert.equal(geometry.x(0), geometry.left + 0.4 * (geometry.right - geometry.left));
+test('the asymmetric five-second window puts the rise at 20 percent and keeps physical axes', () => {
+  const geometry = alignedGeometry(604, 200, [-2, 2], { start_seconds: -1, end_seconds: 4 });
+  assert.equal(geometry.x(-1), geometry.left);
+  assert.equal(geometry.x(4), geometry.right);
+  assert.equal(geometry.x(0), geometry.left + 0.2 * (geometry.right - geometry.left));
   assert.equal(geometry.y(-2), geometry.bottom);
   assert.equal(geometry.y(2), geometry.top);
   assert.equal(geometry.angleY(0), geometry.bottom);
@@ -40,6 +40,23 @@ test('focused scale fits the central 98 percent without changing or dropping spi
   assert.deepEqual(amplitudeRange([{ channels: { CH1: [null, null] } }], ['CH1'], 0.98), [-1, 1]);
 });
 
+test('fixed limits use ±0.4 mV and automatic limits include enabled statistics', () => {
+  assert.deepEqual(DEFAULT_EMG_RANGE, [-0.0004, 0.0004]);
+  const window = {
+    channels: { CH1: [-0.0002, -0.0001] },
+    features: { rms: { CH1: [0.00015, 0.0002], CH4: [0.2, 0.3] } },
+  };
+  const features = [{ name: 'rms', channel: 'CH1' }];
+  const range = amplitudeRange([window], ['CH1'], 1, features);
+  assert.ok(range[0] < -0.0002);
+  assert.ok(range[1] > 0.0002);
+  assert.ok(range[1] < 0.001, 'unchecked statistics must not change the range');
+  const featuresOnly = amplitudeRange([window], [], 1, features);
+  assert.ok(featuresOnly[0] > 0, 'statistics remain visible with the waveform unchecked');
+  assert.ok(featuresOnly[1] > 0.0002);
+  assert.equal(clippedSampleCount(window, [], [0, 0.00018], features), 1);
+});
+
 test('Y zoom narrows the range around its original center and reports hidden peaks', () => {
   assert.deepEqual(zoomAmplitudeRange([-2, 6], 4), [1, 3]);
   const window = { channels: { CH1: [null, -2, 1, 2, 3, 6] } };
@@ -51,18 +68,20 @@ test('one canvas overlays four channels, hip angle with gaps, and the red onset 
   const strokes = [];
   const labels = [];
   let path = [];
+  let dash = [];
   const context = {
     setTransform() {}, fillRect() {}, fillText(text) { labels.push(text); }, save() {}, restore() {}, clip() {}, rect() {},
-    setLineDash() {}, beginPath() { path = []; },
+    setLineDash(value) { dash = [...value]; }, beginPath() { path = []; },
     moveTo(x, y) { path.push(['move', x, y]); },
     lineTo(x, y) { path.push(['line', x, y]); },
-    stroke() { strokes.push({ color: this.strokeStyle, path: [...path] }); },
+    stroke() { strokes.push({ color: this.strokeStyle, path: [...path], dash, width: this.lineWidth }); },
   };
   const canvas = { clientWidth: 604, clientHeight: 200, getContext: () => context };
   const window = {
-    time_s: [-2, 0, 1, 3],
+    start_seconds: -1, end_seconds: 4,
+    time_s: [-1, 0, 1, 4],
     channels: Object.fromEntries(EXG_CHANNELS.map((channel) => [channel, [1, null, 2, 1]])),
-    hip_time_s: [-2, 0, 3], hip_angle: [90, null, 180],
+    hip_time_s: [-1, 0, 4], hip_angle: [90, null, 180],
   };
   drawAlignedWaveform(canvas, window, { range: [0, 2], pixelRatio: 2 });
   assert.equal(canvas.width, 1208);
@@ -75,10 +94,41 @@ test('one canvas overlays four channels, hip angle with gaps, and the red onset 
   assert.deepEqual(angle.path.map(([command]) => command), ['move', 'move']);
   const onset = strokes.at(-1);
   assert.equal(onset.color, SIGNAL_COLORS.rise);
-  assert.equal(onset.path[0][1], alignedGeometry(604, 200, [0, 2]).x(0));
+  assert.equal(onset.path[0][1], alignedGeometry(604, 200, [0, 2], window).x(0));
   assert.equal(onset.path[0][1], onset.path[1][1]);
+  assert.deepEqual(labels.slice(5, 11), ['-1 s', 't = 0', '+1 s', '+2 s', '+3 s', '+4 s']);
 
   labels.length = 0;
   drawAlignedWaveform(canvas, window, { range: [-0.00045, 0.00045], pixelRatio: 1 });
   assert.deepEqual(labels.slice(0, 5), ['-0.45', '-0.225', '0', '0.225', '0.45']);
+
+  strokes.length = 0;
+  window.features = Object.fromEntries(['mav', 'rms', 'rmc'].map((name) => [name, {
+    ...Object.fromEntries(EXG_CHANNELS.map((channel) => [channel, [null, 0.0001, 0.0002, 0.0001]])),
+  }]));
+  drawAlignedWaveform(canvas, window, {
+    range: DEFAULT_EMG_RANGE, channels: ['CH1'],
+    features: ['mav', 'rms', 'rmc'].map((name) => ({ name, channel: 'CH1' })), showAngle: false,
+  });
+  const channel = strokes.filter((stroke) => stroke.color === SIGNAL_COLORS.CH1);
+  assert.deepEqual(channel.map((stroke) => stroke.dash), [[], [7, 3], [], [2, 3]]);
+  assert.deepEqual(channel.map((stroke) => stroke.width), [1, 2, 2, 2]);
+  assert.deepEqual(channel[1].path.map(([command]) => command), ['move', 'line', 'line']);
+  assert.equal(strokes.some((stroke) => stroke.color === SIGNAL_COLORS.CH2), false);
+  assert.equal(strokes.some((stroke) => stroke.color === SIGNAL_COLORS.angle), false);
+
+  strokes.length = 0;
+  drawAlignedWaveform(canvas, window, {
+    range: DEFAULT_EMG_RANGE, channels: [], showAngle: false,
+    features: [
+      { name: 'mav', channel: 'CH1' }, { name: 'rms', channel: 'CH2' }, { name: 'rmc', channel: 'CH3' },
+    ],
+  });
+  for (const [channel, dash] of [['CH1', [7, 3]], ['CH2', []], ['CH3', [2, 3]]]) {
+    const signals = strokes.filter((stroke) => stroke.color === SIGNAL_COLORS[channel]);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].width, 2);
+    assert.deepEqual(signals[0].dash, dash);
+  }
+  assert.equal(strokes.some((stroke) => stroke.color === SIGNAL_COLORS.CH4), false);
 });

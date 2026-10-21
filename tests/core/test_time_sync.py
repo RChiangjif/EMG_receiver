@@ -6,6 +6,7 @@ from emg_receiver.core.time_sync import (
     AmbiguousTickGap,
     NoSyncObservations,
     PacketClockEstimator,
+    SampleCounterClock,
     SyncObservation,
     TickUnwrapper,
     anchor_epoch_ns,
@@ -16,6 +17,31 @@ from emg_receiver.core.time_sync import (
 
 
 class TimeSyncTests(unittest.TestCase):
+    def test_legacy_counter_clock_preserves_wrap_and_missing_samples(self):
+        clock = SampleCounterClock(250)
+        first = clock.expand([246, 247, 248, 249, 250, 1, 2, 3, 4, 5, 6, 7, 8], 1_048_000_000)
+        following = clock.expand(list(range(22, 35)), 1_152_000_000)
+        self.assertEqual(first, list(range(13)))
+        self.assertEqual(following, list(range(26, 39)))
+        fit = clock.fit()
+        self.assertEqual(fit.source, "host_sample_counter")
+        self.assertEqual(fit.ns_per_tick, 4_000_000)
+        self.assertEqual(fit.pc_ns(0), 1_000_000_000)
+        self.assertEqual(fit.pc_ns(26), 1_104_000_000)
+        clock.reset()
+        with self.assertRaises(NoSyncObservations):
+            clock.fit()
+
+    def test_legacy_counter_clock_uses_existing_arrival_fit_for_host_clock_skew(self):
+        clock = SampleCounterClock(250)
+        period_ns = 4_333_333
+        for packet in range(800):
+            indices = range(packet * 13, (packet + 1) * 13)
+            counters = [index % 250 + 1 for index in indices]
+            expanded = clock.expand(counters, 1_000_000_000 + indices[-1] * period_ns)
+            self.assertEqual(expanded, list(indices))
+        self.assertAlmostEqual(clock.fit().ns_per_tick, period_ns, places=5)
+
     def test_packet_crosses_24_bit_wrap(self):
         clock = TickUnwrapper()
         first = (1 << 24) - 800

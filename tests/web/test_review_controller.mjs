@@ -9,15 +9,24 @@ import {
 
 
 function fakeVideo() {
+  const listeners = new Map();
   return {
     paused: true,
     currentTime: 0,
     duration: 10,
     playbackRate: 1,
+    HAVE_FUTURE_DATA: 3,
     muted: false,
     src: '',
     playCalls: 0,
     pauseCalls: 0,
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(callback);
+    },
+    emit(type) { (listeners.get(type) || []).forEach((callback) => callback()); },
+    removeAttribute(name) { this[name] = ''; },
+    load() { this.emit('emptied'); },
     async play() { this.paused = false; this.playCalls += 1; },
     pause() { this.paused = true; this.pauseCalls += 1; },
   };
@@ -35,10 +44,10 @@ function fakeAnimationClock() {
       return id;
     },
     cancel(id) { callbacks.delete(id); },
-    step() {
+    step(timestamp) {
       const pending = [...callbacks.values()];
       callbacks.clear();
-      pending.forEach((callback) => callback());
+      pending.forEach((callback) => callback(timestamp));
     },
   };
 }
@@ -52,8 +61,78 @@ const session = {
     { frame_id: 2, timestamp_ns: 6_000_000_000 },
     { frame_id: 3, timestamp_ns: 11_000_000_000 },
   ],
-  exg: [], body_timeline: [], rise_timestamps_ns: [], plugin_timelines: {},
+  exg: [], body_timeline: [], rise_timestamps_ns: [], plugin_timelines: { baseline: [] },
 };
+
+test('Review baseline uses recorded EXG replay, caches per session, and never enables the live plugin', async () => {
+  const calls = [];
+  const rows = [{ timestamp_ns: 1_096_000_000, state: 'STANDING', ch2_rms_mv: 0.4, ch3_rms_mv: 0.5 }];
+  const controller = new ReviewController({
+    video: fakeVideo(),
+    api: async (path, options = {}) => {
+      calls.push([path, options.method || 'GET']);
+      if (path === '/review/models') return [];
+      if (path.endsWith('/baseline')) return rows;
+      return { ...session, session_key: path.split('/').at(-1), plugin_timelines: {} };
+    },
+  });
+  controller.mode = 'review';
+  await controller.selectSession('first');
+  assert.deepEqual(controller.baselineSamples(), rows);
+  await controller.setBaselineEnabled(false);
+  assert.equal(controller.baselineEnabled, false);
+  await controller.setBaselineEnabled(true);
+  await controller.selectSession('second');
+  await controller.selectSession('first');
+  assert.deepEqual(calls.filter(([path]) => path.endsWith('/baseline')), [
+    ['/review/sessions/first/baseline', 'GET'],
+    ['/review/sessions/second/baseline', 'GET'],
+  ]);
+  assert.ok(calls.every(([path, method]) => method === 'GET' && !path.startsWith('/plugins')));
+  controller.stopPlaybackSync();
+});
+
+test('Review baseline displays existing recorded results without running inference', async () => {
+  const rows = [{ timestamp_ns: 1_000_000_000, state: 'SITTING', ch2_rms_mv: 0.3, ch3_rms_mv: 0.4 }];
+  const controller = new ReviewController({
+    video: fakeVideo(),
+    api: async (path) => {
+      assert.equal(path, '/review/sessions/recorded');
+      return { ...session, session_key: 'recorded', plugin_timelines: { baseline: rows } };
+    },
+  });
+  controller.mode = 'review';
+  await controller.selectSession('recorded');
+  assert.deepEqual(controller.baselineSamples(), rows);
+  controller.stopPlaybackSync();
+});
+
+test('switching sessions during autoplay does not replay baseline for the stale selection', async () => {
+  let finishPlay;
+  let finishSecond;
+  const playing = new Promise((resolve) => { finishPlay = resolve; });
+  const secondSession = new Promise((resolve) => { finishSecond = resolve; });
+  const video = fakeVideo();
+  video.play = () => playing;
+  const controller = new ReviewController({
+    video,
+    api: async (path) => {
+      if (path === '/review/sessions/first') return { ...session, session_key: 'first' };
+      assert.equal(path, '/review/sessions/second');
+      return secondSession;
+    },
+  });
+  controller.mode = 'review';
+  const first = controller.selectSession('first', true);
+  await Promise.resolve();
+  const second = controller.selectSession('second');
+  finishPlay();
+  assert.equal(await first, null);
+  finishSecond({ ...session, session_key: 'second' });
+  await second;
+  assert.equal(controller.session.session_key, 'second');
+  controller.stopPlaybackSync();
+});
 
 test('first review activation loads newest session muted and tab switches never mutate live APIs', async () => {
   const calls = [];
@@ -96,6 +175,34 @@ test('five-second seek uses recording timestamps and preserves paused state', as
   assert.equal(video.currentTime, 10);
   assert.equal(video.paused, true);
   assert.equal(video.playCalls, 0);
+});
+
+test('restores the selected recording and paused playhead with its own display filter', async () => {
+  const video = fakeVideo();
+  video.readyState = 1;
+  const calls = [];
+  const controller = new ReviewController({
+    video,
+    getDisplayFilter: () => ({ low_hz: 10, high_hz: 90 }),
+    initialSelection: { session_key: 'older(walking)', playhead_ns: 6_000_000_000 },
+    api: async (path) => {
+      calls.push(path);
+      if (path === '/review/models') return [];
+      if (path === '/review/sessions') return [{ session_key: 'newest' }, { session_key: 'older(walking)' }];
+      return { ...session, session_key: 'older(walking)' };
+    },
+  });
+  await controller.activate('review');
+  assert.equal(controller.sessionKey, 'older(walking)');
+  assert.equal(controller.playheadNs, 6_000_000_000);
+  assert.equal(video.currentTime, 5);
+  assert.equal(video.paused, true);
+  assert.equal(video.playCalls, 0);
+  assert.ok(calls.includes('/review/sessions/older(walking)?low_hz=10&high_hz=90'));
+  await controller.activate('preprocessing');
+  await controller.activate('review');
+  assert.equal(video.currentTime, 5);
+  assert.equal(controller.playheadNs, 6_000_000_000);
 });
 
 test('a rise opens its own session paused at the camera-aligned timestamp', async () => {
@@ -362,7 +469,51 @@ test('queued video events after returning live cannot update review playhead', a
   assert.equal(playheads, 0);
 });
 
-test('playing review samples video time every animation frame and stops in Live mode', async () => {
+test('deleting the selected Session releases its video, replay and selection before another is opened', async () => {
+  const clock = fakeAnimationClock();
+  const video = fakeVideo();
+  const catalog = [];
+  const controller = new ReviewController({
+    video, onSessions: (rows) => catalog.push(rows),
+    requestFrame: (callback) => clock.request(callback), cancelFrame: (id) => clock.cancel(id),
+    api: async (path) => {
+      if (path === '/review/models') return [];
+      if (path === '/review/sessions') return [{ session_key: 'keep' }];
+      return { ...session, session_key: 'keep' };
+    },
+  });
+  controller.mode = 'review'; controller.session = session;
+  controller.sessionKey = session.session_key;
+  controller.sessions = [{ session_key: session.session_key }, { session_key: 'keep' }];
+  controller.playheadNs = 6_000_000_000;
+  controller.replayCache.set(`${session.session_key}\0model`, { model_id: 'model' });
+  controller.replayCache.set('keep\0model', { model_id: 'keep-model' });
+  video.src = 'old-video'; await controller.togglePlayback();
+  controller.forgetSession(session.session_key);
+  assert.equal(video.paused, true); assert.equal(video.src, '');
+  assert.equal(clock.callbacks.size, 0);
+  assert.equal(controller.session, null); assert.equal(controller.sessionKey, null);
+  assert.equal(controller.playheadNs, null); assert.equal(controller.pendingSeekNs, null);
+  assert.equal(controller.replayCache.has(`${session.session_key}\0model`), false);
+  assert.equal(controller.replayCache.get('keep\0model').model_id, 'keep-model');
+  assert.deepEqual(catalog.at(-1), [{ session_key: 'keep' }]);
+  await controller.activate('review');
+  assert.equal(controller.sessionKey, 'keep');
+});
+
+test('deleting a different Session preserves current playback and position', async () => {
+  const controller = new ReviewController({ api: async () => [], video: fakeVideo() });
+  controller.mode = 'review'; controller.session = session;
+  controller.sessionKey = session.session_key; controller.playheadNs = 6_000_000_000;
+  controller.video.currentTime = 5; controller.video.src = 'keep-video';
+  await controller.video.play();
+  controller.forgetSession('other');
+  assert.equal(controller.video.paused, false);
+  assert.equal(controller.video.src, 'keep-video'); assert.equal(controller.video.currentTime, 5);
+  assert.equal(controller.playheadNs, 6_000_000_000); assert.equal(controller.session, session);
+});
+
+test('playing review samples video time at display cadence and stops in Live mode', async () => {
   const clock = fakeAnimationClock();
   const video = fakeVideo();
   const playheads = [];
@@ -380,14 +531,107 @@ test('playing review samples video time every animation frame and stops in Live 
   await controller.togglePlayback();
   assert.equal(clock.callbacks.size, 1);
   video.currentTime = 2.5;
-  clock.step();
+  clock.step(0);
   video.currentTime = 5;
-  clock.step();
+  clock.step(17);
 
   assert.deepEqual(playheads, [3_500_000_000, 6_000_000_000]);
   assert.equal(clock.callbacks.size, 1);
   await controller.activate('live');
   assert.equal(clock.callbacks.size, 0);
+});
+
+test('high refresh displays do not make Review redraw more than 60 times per second', async () => {
+  const clock = fakeAnimationClock();
+  const video = fakeVideo();
+  const playheads = [];
+  const controller = new ReviewController({
+    api: async () => [], video,
+    onPlayhead: (value) => playheads.push(value),
+    requestFrame: (callback) => clock.request(callback),
+    cancelFrame: (id) => clock.cancel(id),
+  });
+  controller.mode = 'review';
+  controller.session = session;
+  await controller.togglePlayback();
+  controller.startPlaybackSync();
+  for (let frame = 0; frame < 180; frame += 1) {
+    video.currentTime = frame / 180;
+    clock.step(frame * 1000 / 180);
+    assert.equal(clock.callbacks.size, 1);
+  }
+  assert.equal(playheads.length, 60);
+  assert.equal(playheads.at(-1), 1_983_333_333.3333333);
+  await controller.togglePlayback();
+  assert.equal(clock.callbacks.size, 0);
+  video.currentTime = 2;
+  await controller.togglePlayback();
+  clock.step(1000);
+  assert.equal(playheads.at(-1), 3_000_000_000);
+  await controller.activate('preprocessing');
+  assert.equal(clock.callbacks.size, 0);
+});
+
+test('Review advances continuously when Firefox repeats coarse video currentTime readings', async () => {
+  const clock = fakeAnimationClock();
+  const video = fakeVideo();
+  let nowMs = 0;
+  const playheads = [];
+  const controller = new ReviewController({
+    api: async () => [], video, monotonicNow: () => nowMs,
+    onPlayhead: (value) => playheads.push(value),
+    requestFrame: (callback) => clock.request(callback),
+    cancelFrame: (id) => clock.cancel(id),
+  });
+  controller.mode = 'review';
+  controller.session = session;
+  video.currentTime = 1;
+  video.readyState = 4;
+  await controller.togglePlayback();
+  video.emit('playing');
+  clock.step(0);
+  nowMs = 16.6;
+  clock.step(nowMs);
+  nowMs = 33.2;
+  clock.step(nowMs);
+  assert.deepEqual(playheads, [2_000_000_000, 2_016_600_000, 2_033_200_000]);
+  // A delayed native reading must not reset the continuous playback clock.
+  video.currentTime = 1.04;
+  nowMs = 49.8;
+  clock.step(nowMs);
+  assert.equal(playheads.at(-1), 2_049_800_000);
+  await controller.togglePlayback();
+});
+
+test('continuous Review clock respects buffering, seek, pause and playback rate changes', async () => {
+  const video = fakeVideo();
+  let nowMs = 0;
+  const controller = new ReviewController({ api: async () => [], video, monotonicNow: () => nowMs });
+  controller.mode = 'review'; controller.session = session;
+  video.readyState = 4; video.currentTime = 1;
+  await video.play(); video.emit('playing');
+  nowMs = 100; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 2_100_000_000);
+
+  video.currentTime = 1.1; video.emit('waiting');
+  nowMs = 500; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 2_100_000_000);
+  video.emit('playing');
+  nowMs = 600; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 2_200_000_000);
+
+  video.currentTime = 1.2; video.playbackRate = 0.5; video.emit('ratechange');
+  nowMs = 800; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 2_300_000_000);
+  video.currentTime = 4; video.seeking = true; video.emit('seeking');
+  nowMs = 1000; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 5_000_000_000);
+  video.seeking = false; video.emit('seeked');
+  nowMs = 1200; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 5_100_000_000);
+  video.currentTime = 4.1; video.pause(); video.emit('pause');
+  nowMs = 1600; controller.syncFromVideo();
+  assert.equal(Math.round(controller.playheadNs), 5_100_000_000);
 });
 
 test('stale session response cannot replace a newer selection', async () => {

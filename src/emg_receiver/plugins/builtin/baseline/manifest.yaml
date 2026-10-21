@@ -1,0 +1,9 @@
+id: baseline
+name: Baseline · CH2 & CH3 RMS
+version: 1.0.0
+dependencies: []
+consumes: [waveform.exg]
+produces: [plugin.result.baseline]
+frontend_module: frontend.js
+supports_recording: true
+settings_schema: {}

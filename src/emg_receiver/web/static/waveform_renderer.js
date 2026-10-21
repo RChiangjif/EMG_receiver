@@ -1,6 +1,5 @@
 const CHANNEL_NAMES = ['CH1', 'CH2', 'CH3', 'CH4'];
 const CHANNEL_COLORS = ['#52d4a2', '#65a7ff', '#ffc857', '#d77dff'];
-const ACC_COLORS = ['#ff6b6b', '#00ffaa', '#4d96ff'];
 
 export class FrameLoop {
   constructor({
@@ -116,23 +115,26 @@ export class WaveformRenderer {
   constructor({
     store = null,
     waveformCanvases = [],
-    accCanvas = null,
-    accState = null,
     devicePixelRatio = () => globalThis.devicePixelRatio || 1,
     requestFrame,
     cancelFrame,
     isVisible,
     now = () => Date.now(),
+    monotonicNow = () => globalThis.performance.now(),
+    createPath = () => new globalThis.Path2D(),
   }) {
     this.store = store;
     this.waveformCanvases = waveformCanvases;
-    this.accCanvas = accCanvas;
-    this.accState = accState;
     this.devicePixelRatio = devicePixelRatio;
     this.now = now;
+    this.monotonicNow = monotonicNow;
+    this.createPath = createPath;
     this.metadata = { markers: [], saturated_channels: [] };
     this.reviewPlayheadMs = null;
+    this._liveClock = null;
     this._backgrounds = new WeakMap();
+    this._liveTraces = new WeakMap();
+    this._recordedTraces = new WeakMap();
     this.loop = new FrameLoop({
       draw: () => this.render(),
       ...(requestFrame ? { requestFrame } : {}),
@@ -144,7 +146,10 @@ export class WaveformRenderer {
 
   setStore(store) {
     this.store = store;
+    this._liveClock = null;
     this._backgrounds = new WeakMap();
+    this._liveTraces = new WeakMap();
+    this._recordedTraces = new WeakMap();
   }
 
   setMetadata(metadata = {}) {
@@ -157,10 +162,27 @@ export class WaveformRenderer {
 
   setLiveMode() {
     this.reviewPlayheadMs = null;
+    this._liveClock = null;
     this._backgrounds = new WeakMap();
+    this._liveTraces = new WeakMap();
+    this._recordedTraces = new WeakMap();
   }
 
-  timeRange(nowMs = this.now()) {
+  liveTimeMs() {
+    if (this.store?.latestExgTimestampNs != null) {
+      const nowMs = this.monotonicNow();
+      // Anchor once per stream. Packet arrival and clock-fit corrections must
+      // not move the time axis or reposition samples already on screen.
+      this._liveClock ??= {
+        sourceMs: this._timestampMs(this.store.latestExgTimestampNs),
+        arrivalMs: this.store.latestExgArrivalMs ?? nowMs,
+      };
+      return this._liveClock.sourceMs + nowMs - this._liveClock.arrivalMs;
+    }
+    return this.now();
+  }
+
+  timeRange(nowMs = this.liveTimeMs()) {
     if (Number.isFinite(this.reviewPlayheadMs)) {
       return { startMs: this.reviewPlayheadMs - 2500, endMs: this.reviewPlayheadMs + 2500 };
     }
@@ -173,7 +195,10 @@ export class WaveformRenderer {
 
   reset() {
     this.store?.reset?.();
-    for (const canvas of [...this.waveformCanvases, this.accCanvas].filter(Boolean)) {
+    this._liveClock = null;
+    this._liveTraces = new WeakMap();
+    this._recordedTraces = new WeakMap();
+    for (const canvas of this.waveformCanvases.filter(Boolean)) {
       canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
     }
   }
@@ -222,32 +247,38 @@ export class WaveformRenderer {
       + (timestampMs - startMs) / (endMs - startMs) * geometry.plotWidth;
   }
 
-  _drawRing(context, geometry, ring, timestampRing, color, scale, nowMs) {
+  _displayTimestampNs(timestampRing, ordinal) {
+    return timestampRing.at(ordinal);
+  }
+
+  _drawRing(context, geometry, ring, timestampRing, color, scale, nowMs, range = this.timeRange(nowMs)) {
     if (!ring || !timestampRing || ring.length < 2) return;
+    const recorded = this.store.recorded;
     const ratio = this.devicePixelRatio();
     const amplitude = Math.max(1, (geometry.bottom - geometry.top) / 2 - 6 * ratio);
     let drawing = false;
     let previousTimestampNs = null;
-    const sampleRate = timestampRing === this.store.accTimestampRing
-      ? this.store.accSampleRate
-      : this.store.exgSampleRate;
+    const sampleRate = this.store.exgSampleRate || (ring.capacity / this.store.windowSeconds);
     const expectedIntervalNs = BigInt(Math.round(
-      1_000_000_000 / (sampleRate || (ring.capacity / this.store.windowSeconds)),
+      1_000_000_000 / sampleRate,
     ));
     context.strokeStyle = color;
     context.lineWidth = ratio;
     context.beginPath();
+    const { startMs, endMs } = range;
+    const startNs = BigInt(Math.round(startMs * 1_000_000));
+    const endNs = BigInt(Math.round(endMs * 1_000_000));
+    const pixelsPerNs = geometry.plotWidth / (endMs - startMs) / 1_000_000;
     let first = 0;
     let last = ring.length;
-    if (this.store.recorded && timestampRing === this.store.exgTimestampRing) {
-      const { startMs, endMs } = this.timeRange(nowMs);
-      const lowerBound = (targetMs, includeEqual) => {
+    if (recorded && timestampRing === this.store.exgTimestampRing) {
+      const lowerBound = (targetNs, includeEqual) => {
         let low = 0;
         let high = ring.length;
         while (low < high) {
           const middle = Math.floor((low + high) / 2);
-          const timestampMs = this._timestampMs(timestampRing.at(middle));
-          if (timestampMs < targetMs || (!includeEqual && timestampMs === targetMs)) {
+          const timestampNs = timestampRing.at(middle);
+          if (timestampNs < targetNs || (!includeEqual && timestampNs === targetNs)) {
             low = middle + 1;
           } else {
             high = middle;
@@ -255,8 +286,8 @@ export class WaveformRenderer {
         }
         return low;
       };
-      first = lowerBound(startMs, true);
-      last = lowerBound(endMs, false);
+      first = lowerBound(startNs, true);
+      last = lowerBound(endNs, false);
     }
     for (let ordinal = first; ordinal < last; ordinal += 1) {
       const value = ring.at(ordinal);
@@ -264,12 +295,12 @@ export class WaveformRenderer {
       const valid = ring.isValidAt(ordinal)
         && timestampRing.isValidAt(ordinal)
         && Number.isFinite(value);
-      const x = this._sourceX(geometry, timestampNs, nowMs);
+      const x = geometry.left + Number(timestampNs - startNs) * pixelsPerNs;
       const y = geometry.centerY
         - Math.max(-scale, Math.min(scale, value)) / scale * amplitude;
-      const discontinuous = previousTimestampNs !== null
+      const discontinuous = recorded && previousTimestampNs !== null
         && timestampNs - previousTimestampNs > expectedIntervalNs * 3n / 2n;
-      if (!valid || x < geometry.left || x > geometry.right) {
+      if (!valid || (recorded && (x < geometry.left || x > geometry.right))) {
         drawing = false;
       } else if (!drawing || discontinuous) {
         context.moveTo(x, y);
@@ -282,6 +313,62 @@ export class WaveformRenderer {
     context.stroke();
   }
 
+  _drawLiveRing(canvas, context, geometry, ring, color, scale, nowMs) {
+    const key = `${this.store.latestExgSampleIndex}:${ring?.length ?? 0}:${geometry.width}:${geometry.height}:${this.devicePixelRatio()}:${color}:${scale}`;
+    let cached = this._liveTraces.get(canvas);
+    if (cached?.key !== key) {
+      const path = this.createPath();
+      this._drawRing({
+        beginPath() {}, stroke() {},
+        moveTo: (x, y) => path.moveTo(x, y),
+        lineTo: (x, y) => path.lineTo(x, y),
+      }, geometry, ring, this.store.exgTimestampRing, color, scale, nowMs);
+      cached = { key, path, timeMs: nowMs };
+      this._liveTraces.set(canvas, cached);
+    }
+    context.strokeStyle = color;
+    context.lineWidth = this.devicePixelRatio();
+    context.save();
+    context.beginPath();
+    context.rect(geometry.left, geometry.top, geometry.plotWidth, geometry.bottom - geometry.top);
+    context.clip();
+    // Reuse the path between packets, but move it with the continuous clock.
+    context.translate((cached.timeMs - nowMs) / (this.store.windowSeconds * 1000) * geometry.plotWidth, 0);
+    context.stroke(cached.path);
+    context.restore();
+  }
+
+  _drawRecordedRing(canvas, context, geometry, ring, color, scale, nowMs) {
+    const { startMs, endMs } = this.timeRange(nowMs);
+    const windowMs = endMs - startMs;
+    const cacheStartMs = Math.floor(startMs / windowMs) * windowMs;
+    const height = geometry.bottom - geometry.top;
+    const key = `${cacheStartMs}:${geometry.plotWidth}:${height}:${this.devicePixelRatio()}:${color}:${scale}`;
+    let cached = this._recordedTraces.get(canvas);
+    if (cached?.key !== key) {
+      const image = canvas.ownerDocument.createElement('canvas');
+      image.width = Math.ceil(geometry.plotWidth * 2);
+      image.height = Math.ceil(height);
+      this._drawRing(image.getContext('2d'), {
+        left: 0, right: geometry.plotWidth * 2,
+        top: 0, bottom: height, centerY: height / 2,
+        plotWidth: geometry.plotWidth * 2,
+      }, ring, this.store.exgTimestampRing, color, scale, nowMs, {
+        startMs: cacheStartMs, endMs: cacheStartMs + windowMs * 2,
+      });
+      cached = { key, image };
+      this._recordedTraces.set(canvas, cached);
+    }
+    // Each channel retains one strip spanning two visible windows. Advance
+    // within that strip instead of rebuilding the immutable sample path.
+    context.drawImage(
+      cached.image,
+      (startMs - cacheStartMs) / windowMs * geometry.plotWidth, 0,
+      geometry.plotWidth, height,
+      geometry.left, geometry.top, geometry.plotWidth, height,
+    );
+  }
+
   _drawMarkers(context, geometry, ring, timestampRing, nowMs, ratio) {
     if (!ring || this.store.latestExgSampleIndex === null) return;
     const firstIndex = this.store.latestExgSampleIndex - BigInt(ring.length - 1);
@@ -291,7 +378,7 @@ export class WaveformRenderer {
       const ordinal = Number(markerIndex - firstIndex);
       if (ordinal < 0 || ordinal >= timestampRing.length
         || !timestampRing.isValidAt(ordinal)) continue;
-      const x = this._sourceX(geometry, timestampRing.at(ordinal), nowMs);
+      const x = this._sourceX(geometry, this._displayTimestampNs(timestampRing, ordinal), nowMs);
       if (x < geometry.left || x > geometry.right) continue;
       context.strokeStyle = marker.kind === 'calibrated' ? '#f2f4f5' : '#ff5c5c';
       context.fillStyle = context.strokeStyle;
@@ -311,8 +398,7 @@ export class WaveformRenderer {
     }
   }
 
-  render(timestamp = this.now()) {
-    if (!this.store) return;
+  render(timestamp = this.liveTimeMs()) {
     const ratio = this.devicePixelRatio();
     this.waveformCanvases.forEach((canvas, index) => {
       const { context, geometry } = this._prepare(
@@ -320,16 +406,21 @@ export class WaveformRenderer {
         [{ text: CHANNEL_NAMES[index], color: CHANNEL_COLORS[index] }],
         ratio,
       );
+      if (!this.store) return;
       const ring = this.store.exgRings.get(index);
-      this._drawRing(
-        context,
-        geometry,
-        ring,
-        this.store.exgTimestampRing,
-        CHANNEL_COLORS[index],
-        0.00045,
-        timestamp,
-      );
+      if (this.store.recorded) {
+        this._drawRecordedRing(canvas, context, geometry, ring, CHANNEL_COLORS[index], 0.00045, timestamp);
+      } else {
+        this._drawLiveRing(
+          canvas,
+          context,
+          geometry,
+          ring,
+          CHANNEL_COLORS[index],
+          0.00045,
+          timestamp,
+        );
+      }
       this._drawMarkers(
         context,
         geometry,
@@ -339,26 +430,5 @@ export class WaveformRenderer {
         ratio,
       );
     });
-    if (!this.accCanvas) return;
-    const labels = ['X', 'Y', 'Z'].map((text, row) => ({
-      text, color: ACC_COLORS[row], row,
-    }));
-    const { context, geometry } = this._prepare(this.accCanvas, labels, ratio);
-    this.store.accRings.forEach((ring, index) => {
-      this._drawRing(
-        context,
-        geometry,
-        ring,
-        this.store.accTimestampRing,
-        ACC_COLORS[index],
-        2000,
-        timestamp,
-      );
-    });
-    if (this.accState) {
-      this.accState.textContent = this.store.latestAccSampleIndex === null
-        ? 'WAITING FOR ACC PACKETS'
-        : `${this.store.latestAccSampleIndex + 1n} SAMPLES · X / Y / Z`;
-    }
   }
 }

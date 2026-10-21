@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 from emg_receiver.core.models import ExgBatch
 from emg_receiver.core.time_sync import ClockFit, SyncObservation
 from emg_receiver.plugins.base import PluginManifest
@@ -75,11 +76,11 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             manager = SessionManager(directory)
             settings = {
-                "device_name": "EXG_34DA4082",
+                "device_name": DEFAULT_DEVICE_NAME,
                 "waveform_filter": {"low_hz": 20.0, "high_hz": 100.0},
             }
             session = await manager.start(READY, settings=settings)
-            self.assertEqual(session.settings, {"device_name": "EXG_34DA4082"})
+            self.assertEqual(session.settings, {"device_name": DEFAULT_DEVICE_NAME})
             self.assertIn("waveform_filter", settings)
             recording = json.loads((session.directory / "session.json").read_text())
             self.assertEqual(recording["settings"], session.settings)
@@ -87,7 +88,7 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
                 clock_fit=clock_fit(), epoch_anchor=(1_000_000_000, 5_000_000)
             )
             completed = json.loads((session.directory / "session.json").read_text())
-            self.assertEqual(completed["settings"], {"device_name": "EXG_34DA4082"})
+            self.assertEqual(completed["settings"], {"device_name": DEFAULT_DEVICE_NAME})
 
     async def test_plugins_are_armed_before_shared_recording_window_opens(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -219,7 +220,7 @@ class SessionManagerTests(unittest.IsolatedAsyncioTestCase):
             session = await manager.start(
                 READY,
                 participants=((manifest("detector"), plugin),),
-                settings={"device_name": "EXG_34DA4082"},
+                settings={"device_name": DEFAULT_DEVICE_NAME},
             )
             manager.record_batch(batch())
             await asyncio.sleep(0)

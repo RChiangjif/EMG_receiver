@@ -1,4 +1,4 @@
-import { createHipAngleChart } from '/static/hip_angle_chart.js?v=20261019-4';
+import { createHipAngleChart } from '/static/hip_angle_chart.js';
 
 export function createVisualization({ root, plugin }) {
   const chart = createHipAngleChart({ root, title: plugin.name });

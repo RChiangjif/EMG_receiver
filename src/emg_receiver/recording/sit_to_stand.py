@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 from typing import Iterable
 
-
-RISE_LOOKBACK_NS = 700_000_000
+from emg_receiver.body_labels import BEND_KNEE, SITTING, STANDING, RISE_LOOKBACK_NS
 
 
 class SitToStandDetector:
+    _from_state = SITTING
+
     def __init__(self) -> None:
         self._hip_angles: deque[tuple[int, float]] = deque()
         self._previous_state: str | None = None
@@ -26,10 +27,14 @@ class SitToStandDetector:
         if hip_angle is not None:
             self._hip_angles.append((timestamp_ns, hip_angle))
         onset_ns = None
-        if self._previous_state == "SITTING" and state == "STANDING" and self._hip_angles:
+        if self._previous_state == self._from_state and state == STANDING and self._hip_angles:
             onset_ns = min(self._hip_angles, key=lambda item: (item[1], item[0]))[0]
         self._previous_state = state
         return onset_ns
+
+
+class BendKneeToStandingDetector(SitToStandDetector):
+    _from_state = BEND_KNEE
 
 
 def write_rise_timestamps_csv(path: Path, timestamps_ns: Iterable[int]) -> None:

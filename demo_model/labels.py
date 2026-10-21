@@ -1,21 +1,19 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 from typing import Iterable, Mapping
 
-from emg_receiver.plugins.builtin.mediapipe_body_state.recognizer import (
-    STANDING_KNEE_ANGLE_DEGREES,
-    body_state_from_knee_angle,
+from emg_receiver.body_labels import (
+    BEND_KNEE_TO_STAND, DEFAULT_LABEL_MODE, BEND_KNEE, SITTING, STANDING, UNKNOWN,
+    STANDING_KNEE_ANGLE_DEGREES, bent_knee_state, body_state_from_knee_angle,
 )
+from emg_receiver.recording.sit_to_stand import BendKneeToStandingDetector, SitToStandDetector
 
 
 SECOND_NS = 1_000_000_000
-SITTING = "SITTING"
-STANDING = "STANDING"
-UNKNOWN = "UNKNOWN"
 KNEE_STANDING_DEGREES = STANDING_KNEE_ANGLE_DEGREES
 
 _LANDMARKS = (11, 12, 23, 24, 25, 26, 27, 28)
@@ -38,6 +36,33 @@ class LabelResult:
     invalid_intervals_ns: tuple[tuple[int, int], ...]
 
 
+def recorded_label_transitions(observations: Iterable[PoseObservation], label_mode: str) -> list[tuple[int, int]]:
+    detector = BendKneeToStandingDetector() if label_mode == BEND_KNEE_TO_STAND else SitToStandDetector()
+    events = []
+    for observation in observations:
+        onset = detector.observe(observation.timestamp_ns, observation.state, observation.hip_angle)
+        if onset is not None:
+            events.append((onset, observation.timestamp_ns))
+    return events
+
+
+def apply_label_deletions(labels: LabelResult, manifest: dict) -> LabelResult:
+    deleted = manifest.get("deleted_labels", [])
+    if not deleted:
+        return labels
+    transitions = {int(item["transition_ns"]) for item in deleted if item["transition_ns"] is not None}
+    onsets = {int(item["timestamp_ns"]) for item in deleted if item["transition_ns"] is None}
+    remaining = [
+        (transition, onset) for transition, onset in zip(labels.valid_transition_ns, labels.rise_timestamps_ns)
+        if transition not in transitions and onset not in onsets
+    ]
+    return replace(
+        labels,
+        valid_transition_ns=tuple(transition for transition, _ in remaining),
+        rise_timestamps_ns=tuple(onset for _, onset in remaining),
+    )
+
+
 def _angle_degrees(a, vertex, c) -> float:
     left = tuple(a[index] - vertex[index] for index in range(3))
     right = tuple(c[index] - vertex[index] for index in range(3))
@@ -55,27 +80,30 @@ def _point(row: Mapping[str, str | None], index: int) -> tuple[float, float, flo
     return tuple(float(row[f"world_{index}_{axis}"]) for axis in ("x", "y", "z"))
 
 
-def observation_from_row(row: Mapping[str, str | None]) -> PoseObservation:
+def observation_from_row(row: Mapping[str, str | None], label_mode: str = DEFAULT_LABEL_MODE) -> PoseObservation:
     timestamp_ns = int(row["timestamp_ns"])
     if any(row.get(f"world_{index}_{axis}") in (None, "") for index in _LANDMARKS for axis in ("x", "y", "z")):
         return PoseObservation(timestamp_ns, UNKNOWN, None, None)
 
     points = {index: _point(row, index) for index in _LANDMARKS}
-    knee_angle = sum(
+    knee_angles = tuple(
         _angle_degrees(points[hip], points[knee], points[ankle])
         for hip, knee, ankle in ((23, 25, 27), (24, 26, 28))
-    ) / 2.0
+    )
+    knee_angle = sum(knee_angles) / 2.0
     hip_angle = sum(
         _angle_degrees(points[shoulder], points[hip], points[knee])
         for shoulder, hip, knee in ((11, 23, 25), (12, 24, 26))
     ) / 2.0
     state = body_state_from_knee_angle(knee_angle)
+    if label_mode == BEND_KNEE_TO_STAND:
+        state, knee_angle = bent_knee_state(*knee_angles)
     return PoseObservation(timestamp_ns, state, knee_angle, hip_angle)
 
 
-def read_pose_observations(path: str | Path) -> tuple[PoseObservation, ...]:
+def read_pose_observations(path: str | Path, label_mode: str = DEFAULT_LABEL_MODE) -> tuple[PoseObservation, ...]:
     with Path(path).open(newline="", encoding="utf-8") as source:
-        return tuple(observation_from_row(row) for row in csv.DictReader(source))
+        return tuple(observation_from_row(row, label_mode) for row in csv.DictReader(source))
 
 
 def merge_intervals(
@@ -92,8 +120,19 @@ def merge_intervals(
 
 def derive_rise_labels(
     observations: Iterable[PoseObservation],
+    label_mode: str = DEFAULT_LABEL_MODE,
 ) -> LabelResult:
     values = tuple(observations)
+    if label_mode == BEND_KNEE_TO_STAND:
+        events = recorded_label_transitions(values, label_mode)
+        changes = tuple(
+            right.timestamp_ns for left, right in zip(values, values[1:])
+            if {left.state, right.state} == {BEND_KNEE, STANDING}
+        )
+        return LabelResult(
+            tuple(transition for _, transition in events), (),
+            tuple(onset for onset, _ in events), changes, (),
+        )
     posture_changes = tuple(
         right.timestamp_ns
         for left, right in zip(values, values[1:])

@@ -67,23 +67,6 @@ test('decodes EXG channel-major float32 and preserves uint64 sample index', () =
   assert.equal(decoded.firstTimestampNs, 1_800_000_000_123_456_789n);
 });
 
-test('decodes ACC XYZ channel-major int16', () => {
-  const decoded = decodeWaveformFrame(frame({
-    kind: 2,
-    mask: 0,
-    values: [[1, -2], [300, -400], [5, 6]],
-    firstIndex: 99n,
-    sampleRate: 50,
-  }));
-
-  assert.equal(decoded.kind, 'acc');
-  assert.deepEqual(decoded.values.map((values) => [...values]), [
-    [1, -2],
-    [300, -400],
-    [5, 6],
-  ]);
-});
-
 test('rejects malformed headers and payload lengths', () => {
   const malformed = [
     frame().slice(0, 23),
@@ -107,11 +90,10 @@ function hello(overrides = {}) {
     protocol: 'EWV1',
     version: 1,
     exg_sample_rate: 250,
-    acc_sample_rate: 50,
     channels: [0],
     channel_mask: 1,
     window_seconds: 5,
-    capacities: { exg: 1250, acc: 250 },
+    capacities: { exg: 1250 },
     filter: { enabled: true, low_hz: 0.5, high_hz: 40 },
     ...overrides,
   };
@@ -120,13 +102,11 @@ function hello(overrides = {}) {
 test('allocates fixed five-second typed rings and wraps chronologically', () => {
   const store = new WaveformStreamStore(hello());
   assert.equal(store.exgRings.get(0).capacity, 1250);
-  assert.equal(store.accRings[0].capacity, 250);
 
   store.configure(hello({
     exg_sample_rate: 2,
-    acc_sample_rate: 1,
     window_seconds: 2,
-    capacities: { exg: 4, acc: 2 },
+    capacities: { exg: 4 },
   }));
   store.append(decodeWaveformFrame(frame({
     values: [[1, 2, 3]], firstIndex: 0n, sampleRate: 2, sequence: 0,
@@ -144,7 +124,7 @@ test('allocates fixed five-second typed rings and wraps chronologically', () => 
 test('preserves gaps and ignores duplicate or older frames', () => {
   const store = new WaveformStreamStore(hello({
     exg_sample_rate: 2,
-    capacities: { exg: 10, acc: 250 },
+    capacities: { exg: 10 },
   }));
   store.append(decodeWaveformFrame(frame({
     values: [[1, 2]], firstIndex: 10n, sampleRate: 2, sequence: 0,
@@ -164,41 +144,11 @@ test('preserves gaps and ignores duplicate or older frames', () => {
   assert.equal(store.latestArrivalMs, 20);
 });
 
-test('ACC gaps use validity masks instead of false samples', () => {
-  const store = new WaveformStreamStore(hello({
-    acc_sample_rate: 2,
-    capacities: { exg: 1250, acc: 10 },
-  }));
-  store.append(decodeWaveformFrame(frame({
-    kind: 2, mask: 0, values: [[1], [2], [3]], firstIndex: 5n,
-    sampleRate: 2, sequence: 0,
-  })), 10);
-  store.append(decodeWaveformFrame(frame({
-    kind: 2, mask: 0, values: [[7], [8], [9]], firstIndex: 8n,
-    sampleRate: 2, sequence: 1,
-  })), 20);
 
-  assert.deepEqual([...store.accRings[0].snapshot()], [1, 0, 0, 7]);
-  assert.deepEqual([...store.accRings[0].validSnapshot()], [1, 0, 0, 1]);
-});
-
-test('tracks EXG and ACC arrival clocks independently', () => {
-  const store = new WaveformStreamStore(hello());
-  store.append(decodeWaveformFrame(frame({ firstIndex: 0n })), 10);
-  store.append(decodeWaveformFrame(frame({
-    kind: 2, mask: 0, values: [[1], [2], [3]], firstIndex: 0n,
-    sampleRate: 50, sequence: 1,
-  })), 25);
-
-  assert.equal(store.latestExgArrivalMs, 10);
-  assert.equal(store.latestAccArrivalMs, 25);
-});
-
-test('tracks the latest source timestamp for EXG and ACC independently', () => {
+test('tracks the latest source timestamp and arrival time for EXG', () => {
   const store = new WaveformStreamStore(hello({
     exg_sample_rate: 2,
-    acc_sample_rate: 2,
-    capacities: { exg: 10, acc: 10 },
+    capacities: { exg: 10 },
   }));
   store.append(decodeWaveformFrame(frame({
     values: [[1, 2, 3]],
@@ -206,24 +156,14 @@ test('tracks the latest source timestamp for EXG and ACC independently', () => {
     firstTimestampNs: 1_000_000_000n,
     sampleRate: 2,
   })), 10);
-  store.append(decodeWaveformFrame(frame({
-    kind: 2,
-    mask: 0,
-    values: [[1, 2], [3, 4], [5, 6]],
-    firstIndex: 0n,
-    firstTimestampNs: 2_000_000_000n,
-    sampleRate: 2,
-    sequence: 1,
-  })), 20);
-
   assert.equal(store.latestExgTimestampNs, 2_000_000_000n);
-  assert.equal(store.latestAccTimestampNs, 2_500_000_000n);
+  assert.equal(store.latestExgArrivalMs, 10);
 });
 
 test('retains every source timestamp when received indexes are contiguous across a time gap', () => {
   const store = new WaveformStreamStore(hello({
     exg_sample_rate: 2,
-    capacities: { exg: 10, acc: 10 },
+    capacities: { exg: 10 },
   }));
   store.append(decodeWaveformFrame(frame({
     values: [[1, 2]],

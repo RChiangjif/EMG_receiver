@@ -71,7 +71,7 @@ class StaticUiTests(unittest.TestCase):
                 for plugin_id in ("camera", "mediapipe_body_state", "mediapipe_hip_angle"):
                     self.assertEqual(manager.status(plugin_id).state, "running")
                 self.assertEqual(client.get("/api/v1/plugins/mediapipe_hip_angle/frontend.js").status_code, 200)
-                self.assertEqual(client.get("/static/hip_angle_chart.js?v=20261019-4").status_code, 200)
+                self.assertEqual(client.get("/static/hip_angle_chart.js").status_code, 200)
                 parser = IdCollector()
                 parser.feed(client.get("/").text)
                 self.assertIn("data-review-only", parser.attributes["hip-angle-module"])
@@ -116,14 +116,15 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("event.key === 'ArrowLeft'", javascript)
         self.assertNotIn("location.href", javascript)
 
-    def test_review_reuses_four_waveforms_and_one_camera_overlay_without_acc(self):
+    def test_live_and_review_reuse_four_waveforms_without_acc(self):
         root = Path(__file__).resolve().parents[2]
         html = (root / "src/emg_receiver/web/static/index.html").read_text(encoding="utf-8")
         javascript = (root / "src/emg_receiver/web/static/app.js").read_text(encoding="utf-8")
 
         self.assertEqual(html.count('id="camera-overlay"'), 1)
         self.assertEqual(html.count('data-waveform-channel='), 4)
-        self.assertIn('class="channel-chart acc-chart" data-live-only', html)
+        self.assertNotIn('id="acc-waveform"', html)
+        self.assertNotIn('id="acc-state"', html)
         self.assertIn("cameraOverlay.setRecordedPose", javascript)
         self.assertIn("135° BODY STATE", javascript)
         self.assertIn("modelTimelineGeometry", javascript)
@@ -145,14 +146,14 @@ class StaticUiTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn("from '/static/waveform_stream.js?v=20261006-5'", javascript)
-        self.assertIn("from '/static/waveform_renderer.js?v=20261019-4'", javascript)
+        self.assertRegex(javascript, r"from '/static/waveform_stream\.js'")
+        self.assertRegex(javascript, r"from '/static/waveform_renderer\.js'")
         self.assertIn("/api/v1/waveform", javascript)
         self.assertIn('binaryType = \'arraybuffer\'', javascript)
         self.assertIn("new WaveformStreamStore", javascript)
         self.assertIn("decodeWaveformFrame", javascript)
         self.assertNotIn("waveform.snapshot", javascript)
-        self.assertIn('src="/static/app.js?v=20261019-11"', html)
+        self.assertRegex(html, r'src="/static/app\.js"')
 
     def test_background_poll_does_not_fetch_or_redraw_waveform_state(self):
         source = (
@@ -204,7 +205,7 @@ class StaticUiTests(unittest.TestCase):
             encoding="utf-8"
         )
         for source in (hand_state, gesture):
-            self.assertIn("from '/static/plugin_chart.js?v=20261019-3'", source)
+            self.assertIn("from '/static/plugin_chart.js'", source)
             self.assertIn("export function createVisualization", source)
             self.assertIn("onEvent", source)
             self.assertIn("destroy", source)
@@ -289,7 +290,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("ui.ble.textContent = 'RECONNECTING'", javascript)
         self.assertIn("ui.ble.textContent = 'RECONNECT FAILED'", javascript)
         self.assertIn("event.type === 'receiver.status'", javascript)
-        self.assertIn('src="/static/app.js?v=20261019-11"', html)
+        self.assertRegex(html, r'src="/static/app\.js"')
 
     def test_waveform_draws_all_channels_in_five_second_window_with_marker_styles(self):
         root = Path(__file__).resolve().parents[2]
@@ -304,9 +305,9 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("this.waveformCanvases.forEach", renderer)
         self.assertIn("setLineDash(marker.kind === 'stop'", renderer)
         self.assertIn("TIME (S)", renderer)
-        self.assertIn("WAITING FOR ACC PACKETS", renderer)
+        self.assertNotIn("accCanvas", renderer)
         self.assertIn("capacities.exg", stream)
-        self.assertIn("capacities.acc", stream)
+        self.assertNotIn("accRings", stream)
 
     def test_connection_and_exg_stream_have_separate_statuses(self):
         from pathlib import Path
@@ -321,7 +322,7 @@ class StaticUiTests(unittest.TestCase):
 
         self.assertIn('id="data-state"', html)
         self.assertIn("receiver.protocol_ready ? 'STREAMING' : 'WAIT'", javascript)
-        self.assertIn("WAITING FOR TS01 EXG DATA", javascript)
+        self.assertIn("WAITING FOR EXG DATA", javascript)
         self.assertIn("receiver.last_error", javascript)
         self.assertIn("SIGNAL SATURATED", javascript)
 
@@ -342,7 +343,7 @@ class StaticUiTests(unittest.TestCase):
         for channel in range(1, 5):
             self.assertIn(f'id="channel-toggle-{channel}"', html)
             self.assertIn(f'id="waveform-{channel}"', html)
-        self.assertEqual(html.count('class="waveform-canvas"'), 5)
+        self.assertEqual(html.count('class="waveform-canvas"'), 4)
         self.assertEqual(html.count('data-channel-index="'), 4)
         self.assertIn("data-waveform-channel", html)
         self.assertIn("querySelectorAll('[data-waveform-channel]')", javascript)
@@ -354,7 +355,8 @@ class StaticUiTests(unittest.TestCase):
             "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)",
             css,
         )
-        self.assertNotIn("grid-template-columns: minmax(0, 2fr)", css)
+        main_layout = re.search(r"^main\s*\{([^}]+)\}", css, re.MULTILINE).group(1)
+        self.assertNotIn("grid-template-columns: minmax(0, 2fr)", main_layout)
 
     def test_modules_panel_shares_display_filter_control_between_live_and_review(self):
         root = Path(__file__).resolve().parents[2]
@@ -378,7 +380,7 @@ class StaticUiTests(unittest.TestCase):
         parser.feed(html)
         self.assertNotIn("data-live-only", parser.attributes["waveform-filter-form"])
         self.assertIn("await reviewController.refreshWaveform()", javascript)
-        self.assertIn('src="/static/app.js?v=20261019-11"', html)
+        self.assertRegex(html, r'src="/static/app\.js"')
 
     def test_camera_overlay_draws_multiple_hands_and_reports_both_fps_values(self):
         from pathlib import Path
@@ -430,12 +432,12 @@ class StaticUiTests(unittest.TestCase):
         )
 
         self.assertIn(
-            "from '/static/camera_overlay.js?v=20261019-1'",
+            "from '/static/camera_overlay.js'",
             javascript,
         )
         self.assertIn("cameraOverlay.onEvent(event);", javascript)
         self.assertIn('aria-label="MediaPipe landmark overlay"', html)
-        self.assertIn('src="/static/app.js?v=20261019-11"', html)
+        self.assertRegex(html, r'src="/static/app\.js"')
 
     def test_plugin_visualization_host_is_below_waveforms_and_wired_to_events(self):
         from pathlib import Path

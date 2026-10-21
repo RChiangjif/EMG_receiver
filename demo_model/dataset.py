@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import csv
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from .labels import LabelResult, derive_rise_labels, read_pose_observations
+from .labels import LabelResult, apply_label_deletions, derive_rise_labels, read_pose_observations
+from emg_receiver.body_labels import session_label_mode
 from .preprocessing import (
     BASELINE_SAMPLES,
     SAMPLE_RATE,
@@ -273,10 +275,13 @@ def build_session_dataset(
     if is_walking_session(session):
         label_result = LabelResult((), (), (), (), ())
     else:
+        manifest_path = session / "session.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+        label_mode = session_label_mode(manifest)
         observations = read_pose_observations(
-            session / "plugins" / "mediapipe_body_state" / "predictions.csv"
+            session / "plugins" / "mediapipe_body_state" / "predictions.csv", label_mode,
         )
-        label_result = derive_rise_labels(observations)
+        label_result = apply_label_deletions(derive_rise_labels(observations, label_mode), manifest)
     dataset = build_windows(
         timestamps,
         counters,

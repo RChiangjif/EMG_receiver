@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import json
 import struct
 import tempfile
 import time
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 from emg_receiver.core.protocol import RX_UUID, SyncResponse
 from emg_receiver.core.time_sync import (
     ClockFit,
@@ -86,6 +88,16 @@ def acc_frame() -> bytes:
     return bytes(frame)
 
 
+def legacy_frame(first_counter=1) -> bytes:
+    frame = bytearray(ts01_frame(first_counter=first_counter))
+    frame[:20] = acc_frame()[:20]
+    for channel in range(4):
+        for sample in range(13):
+            offset = 20 + channel * 52 + sample * 4
+            frame[offset:offset + 3] = (channel * 1000 + sample + 1).to_bytes(3, "little")
+    return bytes(frame)
+
+
 SYNC_CONFIG = SyncConfig(
     sensor_tick_hz=32_768,
     initial_exchanges=2,
@@ -100,7 +112,7 @@ SYNC_CONFIG = SyncConfig(
 
 class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_pre_notify_setup_runs_before_notification_subscription(self):
-        device = FakeDevice("EXG_34DA4082", "uuid")
+        device = FakeDevice(DEFAULT_DEVICE_NAME, "uuid")
         FakeScanner.devices = [device]
         events = []
 
@@ -119,7 +131,7 @@ class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
             events.append("datetime")
 
         await service.connect(
-            "EXG_34DA4082",
+            DEFAULT_DEVICE_NAME,
             lambda *_args: None,
             before_notify=before_notify,
         )
@@ -128,7 +140,7 @@ class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
         await service.disconnect()
 
     async def test_name_selection_passes_scanned_device_object_to_client(self):
-        wanted = FakeDevice("EXG_34DA4082", "CORE-BLUETOOTH-UUID")
+        wanted = FakeDevice(DEFAULT_DEVICE_NAME, "CORE-BLUETOOTH-UUID")
         FakeScanner.devices = [FakeDevice("other", "1"), wanted]
         created = []
 
@@ -137,14 +149,14 @@ class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
             return FakeClient(device)
 
         service = ConnectionService(scanner=FakeScanner, client_factory=factory)
-        await service.connect("EXG_34DA4082", lambda *_args: None)
+        await service.connect(DEFAULT_DEVICE_NAME, lambda *_args: None)
 
         self.assertIs(created[0], wanted)
-        self.assertEqual(service.device.name, "EXG_34DA4082")
+        self.assertEqual(service.device.name, DEFAULT_DEVICE_NAME)
         await service.disconnect()
 
     async def test_reconnect_loop_retries_after_scan_failure(self):
-        wanted = FakeDevice("EXG_34DA4082", "device-id")
+        wanted = FakeDevice(DEFAULT_DEVICE_NAME, "device-id")
 
         class FlakyScanner(FakeScanner):
             calls = 0
@@ -167,7 +179,7 @@ class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
 
         await asyncio.wait_for(
             service.run_reconnecting(
-                "EXG_34DA4082",
+                DEFAULT_DEVICE_NAME,
                 lambda *_args: None,
                 on_connected,
                 stop,
@@ -198,7 +210,7 @@ class ConnectionServiceTests(unittest.IsolatedAsyncioTestCase):
 
         await asyncio.wait_for(
             service.run_reconnecting(
-                "EXG_34DA4082",
+                DEFAULT_DEVICE_NAME,
                 lambda *_args: None,
                 lambda _client: None,
                 stop,
@@ -238,8 +250,119 @@ class TimeSyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_legacy_notifications_preserve_the_five_second_live_window(self):
+        bus = EventBus()
+        preview = bus.subscribe("waveform.exg", capacity=None)
+        waveform = WaveformService(window_seconds=5, apply_filter=False)
+        receiver = ReceiverService(bus=bus, waveform=waveform, sync_config=SYNC_CONFIG)
+        receiver.display_epoch_anchor = (1_000_000_000, 0)
+        try:
+            for packet in range(100):
+                payload = legacy_frame(packet * 13 % 250 + 1)
+                arrived_ns = 1_000_000_000 + (packet * 13 + 12) * 4_000_000
+                for delay_ns in (0, 10_000):
+                    with patch(
+                        "emg_receiver.services.receiver.time.perf_counter_ns",
+                        return_value=arrived_ns + delay_ns,
+                    ):
+                        receiver.handle_notification(None, payload)
+
+            self.assertEqual(receiver.status.sample_count, 1300)
+            self.assertEqual(receiver.status.packet_count, 100)
+            self.assertEqual(receiver.status.counter_gaps, 0)
+            self.assertEqual(waveform.received_samples, 1300)
+            self.assertEqual(waveform.acc_received_samples, 300)
+            batches = [preview.get_nowait() for _ in range(100)]
+            with self.assertRaises(asyncio.QueueEmpty):
+                preview.get_nowait()
+            self.assertEqual(batches[0].first_timestamp_ns, 2_000_000_000)
+            self.assertEqual(batches[-1].first_timestamp_ns, 7_148_000_000)
+            self.assertEqual(batches[-1].first_sample_index, 1287)
+            self.assertEqual(batches[-1].batch.sensor_ticks.tolist(), list(range(1287, 1300)))
+            self.assertEqual(receiver.clock_fit().ns_per_tick, 4_000_000)
+        finally:
+            preview.close()
+
+    async def test_reconnecting_accepts_the_same_legacy_frame_as_the_previous_connection(self):
+        waveform = WaveformService(apply_filter=False)
+        receiver = ReceiverService(
+            bus=EventBus(), waveform=waveform, sync_config=SYNC_CONFIG,
+            datetime_settle_seconds=0,
+        )
+        payload = legacy_frame()
+        receiver.handle_notification(None, payload)
+
+        class Client:
+            async def write_gatt_char(self, *_args, **_kwargs):
+                pass
+
+        await receiver._prepare_connection(Client())
+        receiver.handle_notification(None, payload)
+
+        self.assertEqual(receiver.status.sample_count, 13)
+        self.assertEqual(waveform.received_samples, 26)
+        self.assertTrue(receiver.status.protocol_ready)
+
+    async def test_legacy_live_and_recording_work_without_clock_exchanges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bus = EventBus()
+            preview = bus.subscribe("waveform.exg", capacity=1)
+            waveform = WaveformService(window_seconds=1, apply_filter=False)
+            sessions = SessionManager(directory)
+            receiver = ReceiverService(
+                bus=bus, waveform=waveform, sync_config=SYNC_CONFIG, sessions=sessions,
+            )
+            receiver.epoch_anchor = (1_000_000_000, 0)
+            receiver.display_epoch_anchor = receiver.epoch_anchor
+            commands = []
+
+            class Client:
+                async def write_gatt_char(self, *args, **kwargs):
+                    commands.append(args)
+
+            receiver.connection.client = Client()
+
+            def receive(packet):
+                arrived = 1_000_000_000 + (packet * 13 + 12) * 4_000_000
+                with patch("emg_receiver.services.receiver.time.perf_counter_ns", return_value=arrived):
+                    receiver.handle_notification(None, legacy_frame(packet * 13 % 250 + 1))
+
+            for packet in range(20):
+                receive(packet)
+            self.assertTrue(waveform.ready)
+            self.assertTrue(receiver.status.protocol_ready)
+            self.assertFalse(receiver.status.clock_ready)
+            self.assertFalse(receiver.time_sync.ready)
+            self.assertEqual(receiver.status.timing_source, "host_sample_counter")
+            self.assertEqual(preview.get_nowait().batch.sample_count, 13)
+
+            session = await sessions.start(receiver.readiness())
+            await receiver.start_recording_sync()
+            for packet in (20, 21, 22, 23, 25):
+                receive(packet)
+            await receiver.stop_recording_sync()
+            await sessions.stop(clock_fit=receiver.clock_fit(), epoch_anchor=receiver.epoch_anchor)
+
+            with (session.directory / "exg/samples.csv").open(newline="") as source:
+                rows = list(csv.DictReader(source))
+            expected_indices = [*range(260, 312), *range(325, 338)]
+            self.assertEqual([int(row["sensor_tick"]) for row in rows], expected_indices)
+            self.assertEqual([int(row["counter"]) for row in rows], [index % 250 + 1 for index in expected_indices])
+            self.assertEqual([int(row["timestamp_ns"]) for row in rows], [2_000_000_000 + index * 4_000_000 for index in expected_indices])
+            self.assertEqual(set(rows[0]), {"timestamp_ns", "sensor_tick", "counter", "CH1", "CH2", "CH3", "CH4"})
+            self.assertEqual(receiver.status.counter_gaps, 1)
+            self.assertEqual(commands, [])
+            timing = json.loads((session.directory / "exg/time_sync.json").read_text())
+            self.assertEqual(timing["fit"]["source"], "host_sample_counter")
+            self.assertEqual(timing["sensor_tick_kind"], "sample_counter")
+            self.assertFalse(timing["synchronized"])
+            self.assertEqual(timing["observations"], [])
+            self.assertEqual(sessions.state, "idle")
+            self.assertEqual(list(session.directory.rglob("*.tmp")), [])
+            preview.close()
+
     async def test_connection_uses_legacy_datetime_handshake_before_notifications(self):
-        device = FakeDevice("EXG_34DA4082", "device-id")
+        device = FakeDevice(DEFAULT_DEVICE_NAME, "device-id")
         FakeScanner.devices = [device]
         events = []
 

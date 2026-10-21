@@ -3,6 +3,12 @@ export const SIGNAL_COLORS = {
   angle: '#f0f3f5', rise: '#ff5c5c',
 };
 export const EXG_CHANNELS = ['CH1', 'CH2', 'CH3', 'CH4'];
+export const DEFAULT_EMG_RANGE = [-0.0004, 0.0004];
+export const FEATURE_STYLES = {
+  mav: { label: 'MAV', title: '平均絕對值 mean(abs(x))', dash: [7, 3] },
+  rms: { label: 'RMS', title: '均方根 sqrt(mean(x²))', dash: [] },
+  rmc: { label: 'RMC', title: '絕對值三次方的平均開三次方根 ∛mean(|x|³)', dash: [2, 3] },
+};
 
 function finite(value) {
   return value !== null && Number.isFinite(value);
@@ -15,13 +21,20 @@ function quantile(sorted, fraction) {
   return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower);
 }
 
-export function amplitudeRange(windows, channels = EXG_CHANNELS, coverage = 1) {
+function selectedSignals(window, channels, features) {
+  return [
+    ...channels.map((channel) => window.channels[channel]),
+    ...features.map(({ name, channel }) => window.features[name][channel]),
+  ];
+}
+
+export function amplitudeRange(windows, channels = EXG_CHANNELS, coverage = 1, features = []) {
   let minimum = Infinity;
   let maximum = -Infinity;
   const values = [];
   for (const window of windows) {
-    for (const channel of channels) {
-      for (const value of window.channels[channel] || []) {
+    for (const signal of selectedSignals(window, channels, features)) {
+      for (const value of signal || []) {
         if (!finite(value)) continue;
         minimum = Math.min(minimum, value);
         maximum = Math.max(maximum, value);
@@ -46,24 +59,24 @@ export function zoomAmplitudeRange(range, factor) {
   return [center - halfSpan, center + halfSpan];
 }
 
-export function clippedSampleCount(window, channels, range) {
+export function clippedSampleCount(window, channels, range, features = []) {
   let count = 0;
-  for (const channel of channels) {
-    for (const value of window.channels[channel] || []) {
+  for (const signal of selectedSignals(window, channels, features)) {
+    for (const value of signal || []) {
       if (finite(value) && (value < range[0] || value > range[1])) count += 1;
     }
   }
   return count;
 }
 
-export function alignedGeometry(width, height, range) {
+export function alignedGeometry(width, height, range, { start_seconds: start, end_seconds: end }) {
   const left = 62;
   const right = width - 42;
   const top = 20;
   const bottom = height - 30;
   return {
     left, right, top, bottom,
-    x: (seconds) => left + (seconds + 2) / 5 * (right - left),
+    x: (seconds) => left + (seconds - start) / (end - start) * (right - left),
     y: (value) => bottom - (value - range[0]) / (range[1] - range[0]) * (bottom - top),
     angleY: (degrees) => bottom - degrees / 180 * (bottom - top),
   };
@@ -93,6 +106,7 @@ function amplitudeLabel(value) {
 export function drawAlignedWaveform(canvas, window, {
   range = amplitudeRange([window]),
   channels = EXG_CHANNELS,
+  features = [],
   showAngle = true,
   pixelRatio = globalThis.devicePixelRatio || 1,
 } = {}) {
@@ -105,7 +119,7 @@ export function drawAlignedWaveform(canvas, window, {
   context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
   context.fillStyle = '#07090b';
   context.fillRect(0, 0, width, height);
-  const geometry = alignedGeometry(width, height, range);
+  const geometry = alignedGeometry(width, height, range, window);
   const { left, right, top, bottom, x, y, angleY } = geometry;
   context.font = '10px ui-monospace, monospace';
   context.lineWidth = 1;
@@ -118,7 +132,7 @@ export function drawAlignedWaveform(canvas, window, {
     context.textAlign = 'right';
     context.fillText(amplitudeLabel(value * 1000), left - 7, y(value));
   }
-  for (let second = -2; second <= 3; second += 1) {
+  for (let second = Math.ceil(window.start_seconds); second <= window.end_seconds; second += 1) {
     context.strokeStyle = '#20272e';
     context.beginPath(); context.moveTo(x(second), top); context.lineTo(x(second), bottom); context.stroke();
     context.fillStyle = second === 0 ? SIGNAL_COLORS.rise : '#8d98a3';
@@ -140,6 +154,13 @@ export function drawAlignedWaveform(canvas, window, {
     context.lineWidth = 1;
     trace(context, window.time_s, window.channels[channel], x, y);
   }
+  for (const { name, channel } of features) {
+    context.strokeStyle = SIGNAL_COLORS[channel];
+    context.lineWidth = 2;
+    context.setLineDash(FEATURE_STYLES[name].dash);
+    trace(context, window.time_s, window.features[name][channel], x, y);
+  }
+  context.setLineDash([]);
   if (showAngle) {
     context.strokeStyle = SIGNAL_COLORS.angle;
     context.lineWidth = 1.8;

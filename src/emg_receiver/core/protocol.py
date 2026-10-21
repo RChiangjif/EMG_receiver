@@ -8,6 +8,7 @@ import numpy as np
 
 
 PACKET_LEN = 232
+EXG_COUNTER_MODULUS = 250
 LEGACY_ACC_PACKET_LEN = 22
 DATA_MAGIC = b"\xad\xde"
 DATA_VERSION = b"TS01"
@@ -28,6 +29,12 @@ class DataFrame:
 
 @dataclass(frozen=True)
 class AccDataFrame:
+    payload: bytes
+    received_perf_ns: int
+
+
+@dataclass(frozen=True)
+class LegacyDataFrame:
     payload: bytes
     received_perf_ns: int
 
@@ -68,6 +75,15 @@ def valid_data_frame(frame: bytes) -> bool:
     return frame[228:230] == DATA_TRAILER or frame[230:232] == DATA_TRAILER
 
 
+def valid_legacy_data_frame(frame: bytes) -> bool:
+    return (
+        len(frame) == PACKET_LEN
+        and frame.startswith(DATA_MAGIC)
+        and not frame.startswith(DATA_PREFIX)
+        and (frame[228:230] == DATA_TRAILER or frame[230:232] == DATA_TRAILER)
+    )
+
+
 def decode_data_frame(frame: bytes, gain: int = 24) -> DecodedPacket:
     """Decode the four TS01 EXG channels without assigning a clock epoch."""
     if gain <= 0:
@@ -78,6 +94,20 @@ def decode_data_frame(frame: bytes, gain: int = 24) -> DecodedPacket:
     last_tick = int.from_bytes(frame[10:14], "little")
     if first_tick >= 1 << 24 or last_tick >= 1 << 24:
         raise ValueError("packet sensor ticks must be 24-bit unsigned integers")
+    counters, channels = _decode_exg_channels(frame, gain)
+    return DecodedPacket(first_tick, last_tick, counters, channels)
+
+
+def decode_legacy_exg_frame(frame: bytes, gain: int = 24) -> tuple[np.ndarray, np.ndarray]:
+    """Decode the same four channels when bytes 2–19 contain legacy ACC."""
+    if gain <= 0:
+        raise ValueError("gain must be positive")
+    if not valid_legacy_data_frame(frame):
+        raise ValueError("invalid legacy EXG frame")
+    return _decode_exg_channels(frame, gain)
+
+
+def _decode_exg_channels(frame: bytes, gain: int) -> tuple[np.ndarray, np.ndarray]:
     channels = np.empty((4, 13), dtype=np.float64)
     reference_counters = None
     for channel_index in range(4):
@@ -97,11 +127,11 @@ def decode_data_frame(frame: bytes, gain: int = 24) -> DecodedPacket:
         channels[channel_index] = values * 4.5 / gain / (2**23)
     assert reference_counters is not None
     counters_tuple = tuple(int(value) for value in reference_counters)
-    if any(not 1 <= value <= 250 for value in counters_tuple):
+    if any(not 1 <= value <= EXG_COUNTER_MODULUS for value in counters_tuple):
         raise ValueError("EXG sample counter is out of range")
-    if any(right != left % 250 + 1 for left, right in zip(counters_tuple, counters_tuple[1:])):
+    if any(right != left % EXG_COUNTER_MODULUS + 1 for left, right in zip(counters_tuple, counters_tuple[1:])):
         raise ValueError("EXG sample counters are not consecutive")
-    return DecodedPacket(first_tick, last_tick, reference_counters, channels)
+    return reference_counters, channels
 
 
 def decode_legacy_acc_frame(frame: bytes) -> np.ndarray:
@@ -119,7 +149,7 @@ def decode_legacy_acc_frame(frame: bytes) -> np.ndarray:
 
 
 class NUSStreamParser:
-    """Recover TS01 and SR01 messages across arbitrary notifications."""
+    """Recover timestamped or legacy EXG, ACC and SR01 messages."""
 
     def __init__(self) -> None:
         self.buffer = bytearray()
@@ -131,9 +161,9 @@ class NUSStreamParser:
 
     def feed(
         self, data: bytes | bytearray, received_perf_ns: int
-    ) -> list[DataFrame | AccDataFrame | SyncResponse]:
+    ) -> list[DataFrame | LegacyDataFrame | AccDataFrame | SyncResponse]:
         self.buffer.extend(data)
-        messages: list[DataFrame | AccDataFrame | SyncResponse] = []
+        messages: list[DataFrame | LegacyDataFrame | AccDataFrame | SyncResponse] = []
         while self.buffer:
             if self.buffer.startswith(DATA_PREFIX):
                 if len(self.buffer) < PACKET_LEN:
@@ -151,6 +181,11 @@ class NUSStreamParser:
                 # above first, so its timestamp bytes are never read as ACC.
                 if len(self.buffer) < len(DATA_PREFIX):
                     break
+                frame = bytes(self.buffer[:PACKET_LEN])
+                if valid_legacy_data_frame(frame):
+                    del self.buffer[:PACKET_LEN]
+                    messages.append(LegacyDataFrame(frame, received_perf_ns))
+                    continue
                 if len(self.buffer) < LEGACY_ACC_PACKET_LEN:
                     break
                 frame = bytes(self.buffer[:LEGACY_ACC_PACKET_LEN])
@@ -163,11 +198,6 @@ class NUSStreamParser:
                 # before deciding that an AD DE prefix was noise.
                 if len(self.buffer) < PACKET_LEN:
                     break
-                frame = bytes(self.buffer[:PACKET_LEN])
-                if frame[228:230] == DATA_TRAILER or frame[230:232] == DATA_TRAILER:
-                    del self.buffer[:PACKET_LEN]
-                    messages.append(AccDataFrame(frame, received_perf_ns))
-                    continue
                 self._discard(1)
                 continue
             if self.buffer.startswith(SYNC_RESPONSE_PREFIX):

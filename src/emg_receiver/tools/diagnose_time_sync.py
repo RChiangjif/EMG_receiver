@@ -12,6 +12,7 @@ from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 from emg_receiver.core.protocol import (
     RX_UUID,
     TX_UUID,
@@ -371,7 +372,7 @@ async def run(args):
 def standalone_main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address", help="Sensor MAC address / platform device identifier")
-    parser.add_argument("--device-name", default="EXG_34DA4082")
+    parser.add_argument("--device-name", default=DEFAULT_DEVICE_NAME)
     parser.add_argument("--duration", type=float, default=30, help="Capture duration in seconds")
     parser.add_argument("--exchanges", type=int, default=8, help="Number of SY01 requests")
     parser.add_argument("--timeout", type=float, default=1, help="SR01 timeout in seconds")

@@ -42,24 +42,14 @@ export function decodeWaveformFrame(buffer) {
     throw new Error('waveform frame has invalid header values');
   }
 
-  let kind;
-  let indices;
-  let bytesPerValue;
-  if (kindCode === 1) {
-    kind = 'exg';
-    indices = channelIndices(mask);
-    if (mask > 0b1111 || indices.length === 0) {
-      throw new Error('EXG frame has invalid channel mask');
-    }
-    bytesPerValue = 4;
-  } else if (kindCode === 2) {
-    kind = 'acc';
-    if (mask !== 0) throw new Error('ACC frame channel mask must be zero');
-    indices = [0, 1, 2];
-    bytesPerValue = 2;
-  } else {
+  if (kindCode !== 1) {
     throw new Error('waveform frame kind is unsupported');
   }
+  const indices = channelIndices(mask);
+  if (mask > 0b1111 || indices.length === 0) {
+    throw new Error('EXG frame has invalid channel mask');
+  }
+  const bytesPerValue = Float32Array.BYTES_PER_ELEMENT;
 
   const expectedBytes = HEADER_BYTES
     + indices.length * samplesPerChannel * bytesPerValue;
@@ -69,19 +59,15 @@ export function decodeWaveformFrame(buffer) {
   const values = [];
   let offset = HEADER_BYTES;
   for (let channel = 0; channel < indices.length; channel += 1) {
-    const decoded = kind === 'exg'
-      ? new Float32Array(samplesPerChannel)
-      : new Int16Array(samplesPerChannel);
+    const decoded = new Float32Array(samplesPerChannel);
     for (let sample = 0; sample < samplesPerChannel; sample += 1) {
-      decoded[sample] = kind === 'exg'
-        ? view.getFloat32(offset, true)
-        : view.getInt16(offset, true);
+      decoded[sample] = view.getFloat32(offset, true);
       offset += bytesPerValue;
     }
     values.push(decoded);
   }
   return {
-    kind,
+    kind: 'exg',
     kindCode,
     channelMask: mask,
     channelIndices: indices,
@@ -217,7 +203,6 @@ export class WaveformStreamStore {
     this.configuration = structuredClone(configuration);
     this.windowSeconds = configuration.window_seconds;
     this.exgSampleRate = configuration.exg_sample_rate;
-    this.accSampleRate = configuration.acc_sample_rate;
     this.channelMask = configuration.channel_mask;
     const indices = [...configuration.channels].sort((left, right) => left - right);
     if (indices.some((value, index) => value < 0 || value > 3
@@ -229,42 +214,26 @@ export class WaveformStreamStore {
       throw new Error('hello channel mask does not match channels');
     }
     const exgCapacity = checkedCapacity(configuration.capacities.exg, 'EXG');
-    const accCapacity = checkedCapacity(configuration.capacities.acc, 'ACC');
     this.exgRings = new Map(indices.map((index) => [
       index,
       new TypedRing(exgCapacity, Float32Array, Number.NaN),
     ]));
-    this.accRings = Array.from(
-      { length: 3 },
-      () => new TypedRing(accCapacity, Int16Array, 0),
-    );
     this.exgTimestampRing = new TypedRing(exgCapacity, BigInt64Array, 0n);
-    this.accTimestampRing = new TypedRing(accCapacity, BigInt64Array, 0n);
     this.latestExgSampleIndex = null;
-    this.latestAccSampleIndex = null;
     this.latestExgTimestampNs = null;
-    this.latestAccTimestampNs = null;
     this.latestArrivalMs = null;
     this.latestExgArrivalMs = null;
-    this.latestAccArrivalMs = null;
     this._nextExgIndex = null;
-    this._nextAccIndex = null;
   }
 
   reset() {
     for (const ring of this.exgRings.values()) ring.clear();
-    for (const ring of this.accRings) ring.clear();
     this.exgTimestampRing.clear();
-    this.accTimestampRing.clear();
     this.latestExgSampleIndex = null;
-    this.latestAccSampleIndex = null;
     this.latestExgTimestampNs = null;
-    this.latestAccTimestampNs = null;
     this.latestArrivalMs = null;
     this.latestExgArrivalMs = null;
-    this.latestAccArrivalMs = null;
     this._nextExgIndex = null;
-    this._nextAccIndex = null;
   }
 
   _acceptPosition(firstIndex, nextIndex, capacity, clear) {
@@ -280,7 +249,6 @@ export class WaveformStreamStore {
 
   append(decoded, arrivalMs = performance.now()) {
     if (decoded.kind === 'exg') return this._appendExg(decoded, arrivalMs);
-    if (decoded.kind === 'acc') return this._appendAcc(decoded, arrivalMs);
     return false;
   }
 
@@ -328,47 +296,6 @@ export class WaveformStreamStore {
         / BigInt(decoded.sampleRate);
     this.latestArrivalMs = arrivalMs;
     this.latestExgArrivalMs = arrivalMs;
-    return true;
-  }
-
-  _appendAcc(decoded, arrivalMs) {
-    if (decoded.sampleRate !== this.accSampleRate) {
-      this.configure({
-        ...this.configuration,
-        acc_sample_rate: decoded.sampleRate,
-        capacities: {
-          ...this.configuration.capacities,
-          acc: decoded.sampleRate * this.windowSeconds,
-        },
-      });
-    }
-    const capacity = this.accRings[0].capacity;
-    const position = this._acceptPosition(
-      decoded.firstSampleIndex,
-      this._nextAccIndex,
-      capacity,
-      () => {
-        for (const ring of this.accRings) ring.clear();
-        this.accTimestampRing.clear();
-        this._nextAccIndex = null;
-      },
-    );
-    if (!position.accepted) return false;
-    for (const ring of this.accRings) ring.appendGap(position.gap);
-    this.accTimestampRing.appendGap(position.gap);
-    decoded.values.forEach((values, index) => this.accRings[index].append(values));
-    this.accTimestampRing.append(sampleTimestamps(
-      decoded.firstTimestampNs,
-      decoded.samplesPerChannel,
-      decoded.sampleRate,
-    ));
-    this._nextAccIndex = decoded.firstSampleIndex + BigInt(decoded.samplesPerChannel);
-    this.latestAccSampleIndex = this._nextAccIndex - 1n;
-    this.latestAccTimestampNs = decoded.firstTimestampNs
-      + BigInt(decoded.samplesPerChannel - 1) * 1_000_000_000n
-        / BigInt(decoded.sampleRate);
-    this.latestArrivalMs = arrivalMs;
-    this.latestAccArrivalMs = arrivalMs;
     return true;
   }
 }

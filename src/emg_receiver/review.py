@@ -4,6 +4,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -11,7 +12,9 @@ from typing import Any
 
 import numpy as np
 
-from demo_model.labels import derive_rise_labels, observation_from_row
+from demo_model.labels import apply_label_deletions, derive_rise_labels, observation_from_row
+from emg_receiver.body_labels import DEFAULT_LABEL_MODE, LABEL_MODES, session_label_mode
+from emg_receiver.plugins.builtin.baseline.streaming import BaselineClassifier, SAMPLE_RATE
 from emg_receiver.web.waveform_stream import LivePreviewFilter
 
 
@@ -54,12 +57,13 @@ def _landmarks(row: dict[str, str], prefix: str) -> list[dict[str, float | None]
 
 
 class ReviewService:
-    """Read finalized recording files without changing their on-disk schema."""
+    """Access finalized recordings and their editable display names."""
 
     def __init__(self, sessions_root: str | Path) -> None:
         self.sessions_root = Path(sessions_root)
         self._root = self.sessions_root.resolve()
         self._video_lock = threading.Lock()
+        self._session_edit_lock = threading.Lock()
 
     @staticmethod
     def _file(directory: Path, *parts: str, required: bool = True) -> Path | None:
@@ -121,12 +125,41 @@ class ReviewService:
                 continue
             sessions.append({
                 "session_key": directory.name,
+                "display_name": manifest.get("display_name", directory.name),
                 "state": manifest["state"],
                 "started_epoch_ns": int(manifest.get("started_epoch_ns", 0)),
                 "stopped_epoch_ns": manifest.get("stopped_epoch_ns"),
                 "started_time": manifest.get("started_time"),
             })
         return sorted(sessions, key=lambda item: item["started_epoch_ns"], reverse=True)
+
+    def rename_session(self, session_key: str, display_name: str) -> dict[str, str]:
+        display_name = display_name.strip()
+        if not display_name:
+            raise ValueError("Session 名稱不能為空白。")
+        with self._session_edit_lock:
+            directory, manifest = self._session(session_key)
+            manifest["display_name"] = display_name
+            self._write_json(directory / "session.json", manifest)
+        return {"session_key": session_key, "display_name": display_name}
+
+    def delete_session(self, session_key: str) -> dict[str, str]:
+        with self._session_edit_lock, self._video_lock:
+            directory, _manifest = self._session(session_key)
+            shutil.rmtree(directory)
+        return {"session_key": session_key}
+
+    @staticmethod
+    def _write_json(path: Path, payload: dict) -> None:
+        descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=".session_edit_", suffix=".tmp")
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump(payload, output, ensure_ascii=False, indent=2)
+                output.write("\n")
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     def video_path(self, session_key: str) -> Path:
         directory, _manifest = self._session(session_key)
@@ -162,6 +195,76 @@ class ReviewService:
     def session_path(self, session_key: str) -> Path:
         directory, _manifest = self._session(session_key)
         return directory
+
+    def load_baseline(self, session_key: str) -> list[dict[str, Any]]:
+        directory, _manifest = self._session(session_key)
+        predictions = self._file(directory, "plugins", "baseline", "predictions.csv", required=False)
+        if predictions is not None:
+            return _read_rows(predictions)
+        rows = _read_rows(self._file(directory, "exg", "samples.csv"))
+        if not rows:
+            return []
+        preview_filter = LivePreviewFilter(
+            sample_rate=SAMPLE_RATE, channel_count=2, low_hz=4.0, high_hz=40.0,
+        )
+        classifier = BaselineClassifier()
+        counters = np.asarray([row["counter"] for row in rows])
+        channels = np.asarray([[row[channel] for row in rows] for channel in ("CH2", "CH3")])
+        starts = [0, *(np.flatnonzero(counters[1:] != counters[:-1] % SAMPLE_RATE + 1) + 1).tolist()]
+        results = []
+        for start, stop in zip(starts, starts[1:] + [len(rows)]):
+            preview_filter.reset()
+            classifier.reset()
+            filtered = preview_filter.process(channels[:, start:stop])
+            for index, sample in enumerate(filtered.T, start):
+                prediction = classifier.push_sample(*sample)
+                if prediction is not None:
+                    results.append({
+                        "timestamp_ns": int(rows[index]["timestamp_ns"]),
+                        "sensor_tick": int(rows[index]["sensor_tick"]),
+                        **prediction,
+                    })
+        return results
+
+    @staticmethod
+    def _camera_frames(frames_path: Path) -> list[dict[str, int]]:
+        return [
+            {"frame_id": int(row["frame_id"]), "timestamp_ns": int(row["timestamp_ns"])}
+            for row in _read_rows(frames_path)
+        ]
+
+    def _body_timeline(self, directory: Path, label_mode: str = DEFAULT_LABEL_MODE):
+        body_timeline = []
+        observations = ()
+        body_path = self._file(
+            directory, "plugins", "mediapipe_body_state", "predictions.csv", required=False,
+        )
+        if body_path is not None:
+            with body_path.open(newline="", encoding="utf-8") as source:
+                body_rows = list(csv.DictReader(source))
+            observations = tuple(observation_from_row(row, label_mode) for row in body_rows)
+            for row, observation in zip(body_rows, observations):
+                body_timeline.append({
+                    "frame_id": int(row["frame_id"]),
+                    "timestamp_ns": observation.timestamp_ns,
+                    "state": observation.state,
+                    "knee_angle": observation.knee_angle,
+                    "hip_angle": observation.hip_angle,
+                    "pose_landmarks": _landmarks(row, "pose"),
+                    "pose_world_landmarks": _landmarks(row, "world"),
+                })
+        return body_timeline, observations
+
+    def load_camera_session(self, session_key: str) -> dict[str, Any]:
+        directory, manifest = self._session(session_key)
+        frames_path = self._file(directory, "camera", "frames.csv")
+        body_timeline, _observations = self._body_timeline(directory, session_label_mode(manifest))
+        return {
+            "session_key": session_key,
+            "display_name": manifest.get("display_name", session_key),
+            "camera_frames": self._camera_frames(frames_path),
+            "body_timeline": body_timeline,
+        }
 
     def load_session(
         self,
@@ -200,31 +303,10 @@ class ReviewService:
             for index, row in enumerate(exg):
                 for channel in range(1, 5):
                     row[f"display_CH{channel}"] = float(filtered_channels[channel - 1, index])
-        camera_frames = [
-            {"frame_id": int(row["frame_id"]), "timestamp_ns": int(row["timestamp_ns"])}
-            for row in _read_rows(frames_path)
-        ]
-
-        body_timeline = []
-        observations = ()
-        body_path = self._file(
-            directory, "plugins", "mediapipe_body_state", "predictions.csv", required=False,
-        )
-        if body_path is not None:
-            with body_path.open(newline="", encoding="utf-8") as source:
-                body_rows = list(csv.DictReader(source))
-            observations = tuple(observation_from_row(row) for row in body_rows)
-            for row, observation in zip(body_rows, observations):
-                body_timeline.append({
-                    "frame_id": int(row["frame_id"]),
-                    "timestamp_ns": observation.timestamp_ns,
-                    "state": observation.state,
-                    "knee_angle": observation.knee_angle,
-                    "hip_angle": observation.hip_angle,
-                    "pose_landmarks": _landmarks(row, "pose"),
-                    "pose_world_landmarks": _landmarks(row, "world"),
-                })
-        labels = derive_rise_labels(observations)
+        camera_frames = self._camera_frames(frames_path)
+        label_mode = session_label_mode(manifest)
+        body_timeline, observations = self._body_timeline(directory, label_mode)
+        labels = apply_label_deletions(derive_rise_labels(observations, label_mode), manifest)
 
         plugin_timelines: dict[str, list[dict[str, Any]]] = {}
         plugins_root = directory / "plugins"
@@ -240,10 +322,15 @@ class ReviewService:
 
         return {
             "session_key": session_key,
+            "display_name": manifest.get("display_name", session_key),
             "state": manifest["state"],
             "started_epoch_ns": int(manifest.get("started_epoch_ns", 0)),
             "stopped_epoch_ns": manifest.get("stopped_epoch_ns"),
             "display_filter": display_filter,
+            "label_mode": label_mode,
+            "label_description": LABEL_MODES[label_mode]["description"],
+            "state_label": LABEL_MODES[label_mode]["state_label"],
+            "event_label": LABEL_MODES[label_mode]["event_label"],
             "exg": exg,
             "camera_frames": camera_frames,
             "body_timeline": body_timeline,

@@ -221,6 +221,7 @@ class BuiltinPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             set(manifests),
             {
+                "baseline",
                 "camera",
                 "mediapipe_body_state",
                 "mediapipe_gesture",

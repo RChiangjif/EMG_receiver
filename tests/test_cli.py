@@ -6,6 +6,7 @@ import warnings
 from pathlib import Path
 from unittest import mock
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 import emg_receiver.cli as cli
 
 warnings.filterwarnings(
@@ -133,7 +134,7 @@ class CliTests(unittest.TestCase):
         args = cli.parser().parse_args(["diagnose-time-sync"])
 
         self.assertEqual(args.command, "diagnose-time-sync")
-        self.assertEqual(args.device_name, "EXG_34DA4082")
+        self.assertEqual(args.device_name, DEFAULT_DEVICE_NAME)
         self.assertIsNone(args.address)
         self.assertEqual(args.duration, 30)
 

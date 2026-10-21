@@ -7,7 +7,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class ExgBatch:
-    """One decoded packet with expanded device ticks and four EXG channels."""
+    """Four EXG channels on expanded device ticks or legacy sample indices."""
 
     sensor_ticks: np.ndarray
     counters: np.ndarray

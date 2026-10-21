@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 from emg_receiver.config import ConfigStore, default_settings
 from emg_receiver.cli import build_services
 from emg_receiver.platforms import PlatformProfile, detect_platform, permission_guidance
@@ -46,11 +47,11 @@ class ConfigTests(unittest.TestCase):
 
         settings = default_settings(profile, Path("sessions"))
 
-        self.assertEqual(settings["device_name"], "EXG_34DA4082")
+        self.assertEqual(settings["device_name"], DEFAULT_DEVICE_NAME)
         self.assertEqual(settings["plugin_settings"]["camera"]["source"], "/dev/video0")
         self.assertEqual(
             settings["plugin_settings"]["mediapipe_body_state"],
-            {"confidence": 0.7},
+            {"confidence": 0.7, "label_mode": "sit_to_stand"},
         )
 
     def test_yaml_store_round_trips_and_leaves_no_temporary_file(self):

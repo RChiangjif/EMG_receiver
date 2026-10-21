@@ -13,14 +13,15 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from emg_receiver.config import validate_settings
-from emg_receiver.preprocessing_view import PreprocessingViewService
+from emg_receiver.body_labels import DEFAULT_LABEL_MODE, LABEL_MODES
+from emg_receiver.preprocessing_view import LabelChangedError, PreprocessingViewService
 from emg_receiver.review import ReviewService
 from emg_receiver.review_models import ReviewModelService
 from emg_receiver.web.waveform_stream import LiveWaveformEncoder
+from emg_receiver.web.static_files import REVALIDATE_HEADERS, RevalidatingStaticFiles
 
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
@@ -60,6 +61,7 @@ class RuntimeServices:
             },
             "plugins": [status.as_dict() for status in self.plugins.statuses()],
             "settings": self.settings,
+            "camera_label_modes": list(LABEL_MODES.values()),
         }
         if self.reload_token is not None:
             snapshot["development"] = {"reload_token": self.reload_token}
@@ -131,7 +133,6 @@ def browser_event_streams(plugins) -> tuple[str, ...]:
 def _waveform_encoder(waveform: Any) -> LiveWaveformEncoder:
     return LiveWaveformEncoder(
         sample_rate=waveform.sample_rate,
-        acc_sample_rate=waveform.acc_sample_rate,
         channel_indices=tuple(waveform.channel_indices),
         apply_filter=waveform.apply_filter,
         low_hz=waveform.filter_low_hz,
@@ -146,6 +147,10 @@ class ConnectRequest(BaseModel):
 
 class PluginStateRequest(BaseModel):
     enabled: bool
+
+
+class SessionNameRequest(BaseModel):
+    display_name: str
 
 
 class WaveformFilterRequest(BaseModel):
@@ -246,11 +251,11 @@ def create_app(services: RuntimeServices) -> FastAPI:
     app.state.review_models = review_models
     app.state.review_service = review
     app.add_middleware(LoopbackGuardMiddleware)
-    app.mount("/static", StaticFiles(directory=static_directory), name="static")
+    app.mount("/static", RevalidatingStaticFiles(directory=static_directory), name="static")
 
     @app.get("/", include_in_schema=False)
     async def dashboard():
-        return FileResponse(static_directory / "index.html")
+        return FileResponse(static_directory / "index.html", headers=REVALIDATE_HEADERS)
 
     @app.get("/api/v1/state")
     async def state():
@@ -259,6 +264,24 @@ def create_app(services: RuntimeServices) -> FastAPI:
     @app.get("/api/v1/review/sessions")
     async def review_sessions():
         return review.list_sessions()
+
+    @app.patch("/api/v1/review/sessions/{session_key}")
+    async def rename_review_session(session_key: str, request: SessionNameRequest):
+        try:
+            return await asyncio.to_thread(review.rename_session, session_key, request.display_name)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="review session not found") from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.delete("/api/v1/review/sessions/{session_key}")
+    async def delete_review_session(session_key: str):
+        try:
+            return await asyncio.to_thread(review.delete_session, session_key)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="review session not found") from error
+        except OSError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.get("/api/v1/preprocessing/sessions")
     async def preprocessing_sessions():
@@ -283,19 +306,50 @@ def create_app(services: RuntimeServices) -> FastAPI:
         except (OSError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
+    @app.delete("/api/v1/preprocessing/sessions/{session_key}/labels/{event_index}")
+    async def delete_preprocessing_label(session_key: str, event_index: int, timestamp_ns: int):
+        try:
+            return await asyncio.to_thread(preprocessing.delete_label, session_key, event_index, timestamp_ns)
+        except LabelChangedError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="label not found") from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     @app.get("/api/v1/review/sessions/{session_key}")
-    async def review_session(session_key: str):
+    async def review_session(session_key: str, low_hz: float | None = None, high_hz: float | None = None):
         try:
             payload = await asyncio.to_thread(
                 review.load_session,
                 session_key,
-                low_hz=services.waveform.filter_low_hz,
-                high_hz=services.waveform.filter_high_hz,
+                low_hz=services.waveform.filter_low_hz if low_hz is None else low_hz,
+                high_hz=services.waveform.filter_high_hz if high_hz is None else high_hz,
             )
             content = await asyncio.to_thread(
                 json.dumps, payload, separators=(",", ":"),
             )
             return Response(content=content, media_type="application/json")
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="review session not found") from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/api/v1/review/sessions/{session_key}/baseline")
+    async def review_baseline(session_key: str):
+        try:
+            payload = await asyncio.to_thread(review.load_baseline, session_key)
+            content = await asyncio.to_thread(json.dumps, payload, separators=(",", ":"))
+            return Response(content=content, media_type="application/json")
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="review session not found") from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get("/api/v1/review/sessions/{session_key}/camera")
+    async def review_camera_session(session_key: str):
+        try:
+            return await asyncio.to_thread(review.load_camera_session, session_key)
         except KeyError as error:
             raise HTTPException(status_code=404, detail="review session not found") from error
         except (OSError, ValueError) as error:
@@ -430,6 +484,10 @@ def create_app(services: RuntimeServices) -> FastAPI:
             )
         if "plugin_settings" in updates:
             services.plugins.settings = updates["plugin_settings"]
+            for manifest, plugin in services.plugins.running_recording_plugins():
+                if manifest.id == "mediapipe_body_state":
+                    mode = updates["plugin_settings"].get("mediapipe_body_state", {}).get("label_mode", DEFAULT_LABEL_MODE)
+                    plugin.set_label_mode(mode)
         if "channels" in updates or "waveform_filter" in updates:
             services.bus.publish("waveform.config", None)
         return services.settings
@@ -542,10 +600,10 @@ def create_app(services: RuntimeServices) -> FastAPI:
         await websocket.accept()
         events = BrowserEventMux(
             services.bus,
-            ("waveform.exg", "waveform.acc", "waveform.config", "waveform.reset"),
+            ("waveform.exg", "waveform.config", "waveform.reset"),
             # Sample batches are ordered data, not latest-value status. Match
             # exg_program2's plot queue and retain every pending batch.
-            capacities={"waveform.exg": None, "waveform.acc": None},
+            capacities={"waveform.exg": None},
         )
         event_task: asyncio.Task | None = None
         client_task: asyncio.Task | None = None
@@ -573,8 +631,6 @@ def create_app(services: RuntimeServices) -> FastAPI:
                         frame = encoder.encode_exg(payload)
                         if frame is not None:
                             await websocket.send_bytes(frame)
-                    elif stream == "waveform.acc":
-                        await websocket.send_bytes(encoder.encode_acc(payload))
                     event_task = asyncio.create_task(events.get())
         except WebSocketDisconnect:
             pass

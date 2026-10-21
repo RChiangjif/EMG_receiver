@@ -7,6 +7,8 @@ from typing import Any
 
 import yaml
 
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
+from emg_receiver.body_labels import DEFAULT_LABEL_MODE, LABEL_MODES
 from emg_receiver.platforms import PlatformProfile
 
 
@@ -15,7 +17,7 @@ def default_settings(
     sessions_directory: str | Path,
 ) -> dict[str, Any]:
     return {
-        "device_name": "EXG_34DA4082",
+        "device_name": DEFAULT_DEVICE_NAME,
         "channels": [0],
         "waveform_filter": {
             "low_hz": 0.5,
@@ -39,6 +41,7 @@ def default_settings(
             },
             "mediapipe_body_state": {
                 "confidence": 0.7,
+                "label_mode": DEFAULT_LABEL_MODE,
             },
             "emg_hand_state": {},
         },
@@ -96,6 +99,13 @@ def validate_settings(settings: dict[str, Any]) -> None:
             raise ValueError("channels must be a unique list containing values from 0..3")
     if "plugin_settings" in settings and not isinstance(settings["plugin_settings"], dict):
         raise ValueError("plugin_settings must be a mapping")
+    body = settings.get("plugin_settings", {}).get("mediapipe_body_state", {})
+    if (
+        not isinstance(body, dict)
+        or not isinstance(body.get("label_mode", DEFAULT_LABEL_MODE), str)
+        or body.get("label_mode", DEFAULT_LABEL_MODE) not in LABEL_MODES
+    ):
+        raise ValueError("invalid camera label mode")
     if "waveform_filter" in settings:
         waveform_filter = settings["waveform_filter"]
         if not isinstance(waveform_filter, dict):

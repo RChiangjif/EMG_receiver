@@ -2,7 +2,8 @@
 # Camera source is intentionally omitted so the application selects only the
 # Mac built-in camera on macOS, and /dev/video0 on WSL2. Sessions default to the repository's
 # sessions/ directory and can be overridden with --sessions-dir.
-device_name: EXG_34DA4082
+# Device name defaults to DEFAULT_DEVICE_NAME in src/emg_receiver/constants.py.
+# To override it for this computer, add device_name: <BLE advertised name>.
 channels:
 - 0
 - 1

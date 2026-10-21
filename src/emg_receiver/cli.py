@@ -13,6 +13,7 @@ import uvicorn
 
 from emg_receiver.app import RuntimeServices, create_app
 from emg_receiver.config import ConfigStore, default_settings
+from emg_receiver.constants import DEFAULT_DEVICE_NAME
 from emg_receiver.core.time_sync import load_sync_config
 from emg_receiver.core.waveform import WaveformService
 from emg_receiver.plugins.manager import PluginManager
@@ -91,7 +92,7 @@ def parser() -> argparse.ArgumentParser:
         help="capture raw BLE/time-sync evidence without the dashboard",
     )
     diagnose.add_argument("--address")
-    diagnose.add_argument("--device-name", default="EXG_34DA4082")
+    diagnose.add_argument("--device-name", default=DEFAULT_DEVICE_NAME)
     diagnose.add_argument("--duration", type=float, default=30)
     diagnose.add_argument("--exchanges", type=int, default=8)
     diagnose.add_argument("--timeout", type=float, default=1)

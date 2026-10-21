@@ -5,6 +5,7 @@ import asyncio
 import json
 from pathlib import Path
 import subprocess
+import threading
 import time
 from types import SimpleNamespace
 
@@ -95,6 +96,98 @@ def _client(root: Path) -> TestClient:
     return TestClient(create_app(services))
 
 
+def test_review_baseline_replays_raw_exg_without_recorded_predictions(tmp_path):
+    start = 1_000_000_000
+    session = _write_session(tmp_path, "baseline", "completed", start)
+    samples = session / "exg" / "samples.csv"
+    with samples.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(("timestamp_ns", "sensor_tick", "counter", "CH1", "CH2", "CH3", "CH4"))
+        for index in range(500):
+            signal = 0.005 * np.sin(2 * np.pi * 20 * index / 250)
+            writer.writerow((start + index * 4_000_000, index, index % 250 + 1, 0, signal, signal, 0))
+    before = {path.relative_to(session): path.read_bytes() for path in session.rglob("*") if path.is_file()}
+
+    with _client(tmp_path) as client:
+        response = client.get("/api/v1/review/sessions/baseline/baseline")
+        missing = client.get("/api/v1/review/sessions/missing/baseline")
+
+    assert response.status_code == 200
+    rows = response.json()
+    assert len(rows) == 476
+    assert rows[0]["timestamp_ns"] == start + 24 * 4_000_000
+    assert rows[-1]["timestamp_ns"] == start + 499 * 4_000_000
+    assert rows[-1]["sensor_tick"] == 499
+    assert rows[-1]["state"] == "STANDING"
+    np.testing.assert_allclose([rows[-1]["ch2_rms_mv"], rows[-1]["ch3_rms_mv"]], [3.5355, 3.5355], atol=0.001)
+    assert missing.status_code == 404
+    assert {path.relative_to(session): path.read_bytes() for path in session.rglob("*") if path.is_file()} == before
+
+
+def test_review_baseline_preserves_recorded_predictions(tmp_path):
+    session = _write_session(tmp_path, "recorded", "completed", 1_000_000_000)
+    predictions = session / "plugins" / "baseline" / "predictions.csv"
+    predictions.parent.mkdir()
+    predictions.write_text(
+        "timestamp_ns,sensor_tick,state,ch2_rms_mv,ch3_rms_mv\n"
+        "1000000000,1,SITTING,0.3,0.4\n", encoding="utf-8",
+    )
+    with _client(tmp_path) as client:
+        response = client.get("/api/v1/review/sessions/recorded/baseline")
+    assert response.status_code == 200
+    assert response.json() == [{
+        "timestamp_ns": 1_000_000_000, "sensor_tick": 1, "state": "SITTING",
+        "ch2_rms_mv": 0.3, "ch3_rms_mv": 0.4,
+    }]
+
+
+def test_review_baseline_restarts_rms_at_counter_gaps_and_keeps_wraparound(tmp_path):
+    start = 1_000_000_000
+    session = _write_session(tmp_path, "gap", "completed", start)
+    with (session / "exg" / "samples.csv").open("w", newline="", encoding="utf-8") as output:
+        writer = csv.writer(output)
+        writer.writerow(("timestamp_ns", "sensor_tick", "counter", "CH1", "CH2", "CH3", "CH4"))
+        # The first 25 samples wrap 250 -> 1; ten samples are then missing.
+        for index in [*range(25), *range(35, 60)]:
+            writer.writerow((start + index * 4_000_000, index, (240 + index) % 250 + 1, 0, 0, 0, 0))
+    with _client(tmp_path) as client:
+        response = client.get("/api/v1/review/sessions/gap/baseline")
+    assert response.status_code == 200
+    assert response.json() == [
+        {"timestamp_ns": start + index * 4_000_000, "sensor_tick": index,
+         "state": "SITTING", "ch2_rms_mv": 0.0, "ch3_rms_mv": 0.0}
+        for index in (24, 59)
+    ]
+
+
+def test_review_baseline_encodes_results_outside_the_event_loop(tmp_path, monkeypatch):
+    rows = [{"baseline_encoding_probe": True}]
+    encoding_threads = []
+    original_dumps = json.dumps
+
+    def tracked_dumps(value, *args, **kwargs):
+        if value == rows:
+            encoding_threads.append(threading.get_ident())
+        return original_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(ReviewService, "load_baseline", lambda self, key: rows)
+    monkeypatch.setattr(json, "dumps", tracked_dumps)
+    app = _client(tmp_path).app
+
+    async def exercise():
+        import httpx
+        event_loop_thread = threading.get_ident()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            response = await client.get("/api/v1/review/sessions/demo/baseline")
+        assert response.json() == rows
+        assert encoding_threads
+        assert all(thread != event_loop_thread for thread in encoding_threads)
+
+    asyncio.run(exercise())
+
+
 def test_review_lists_only_finalized_video_sessions_newest_first_and_keeps_directory_key(tmp_path):
     _write_session(tmp_path, "older(walking)", "completed", 100)
     _write_session(tmp_path, "newer", "interrupted", 200)
@@ -107,6 +200,83 @@ def test_review_lists_only_finalized_video_sessions_newest_first_and_keeps_direc
 
     assert response.status_code == 200
     assert [item["session_key"] for item in response.json()] == ["newer", "older(walking)"]
+
+
+def test_rename_persists_display_name_across_views_without_changing_recorded_files(tmp_path):
+    session = _write_session(tmp_path, "demo(walking)", "completed", 1_000_000_000)
+    (session / "sit_to_stand.csv").write_text("timestamp_ns\n1000000000\n", encoding="utf-8")
+    original = {path: path.read_bytes() for path in session.rglob("*") if path.is_file()}
+    original_manifest = json.loads(original[session / "session.json"])
+    with _client(tmp_path) as client:
+        response = client.patch(
+            "/api/v1/review/sessions/demo(walking)", json={"display_name": "  起立測試 / 第一次  "},
+        )
+        assert response.status_code == 200
+        assert response.json() == {"session_key": "demo(walking)", "display_name": "起立測試 / 第一次"}
+        for route in (
+            "/review/sessions", "/preprocessing/sessions", "/review/sessions/demo(walking)",
+            "/review/sessions/demo(walking)/camera", "/preprocessing/sessions/demo(walking)",
+        ):
+            payload = client.get("/api/v1" + route).json()
+            item = payload[0] if isinstance(payload, list) else payload
+            assert item["session_key"] == "demo(walking)"
+            assert item["display_name"] == "起立測試 / 第一次"
+
+    assert ReviewService(tmp_path).list_sessions()[0]["display_name"] == "起立測試 / 第一次"
+    assert json.loads((session / "session.json").read_text()) == {
+        **original_manifest, "display_name": "起立測試 / 第一次",
+    }
+    assert all(path.read_bytes() == content for path, content in original.items() if path.name != "session.json")
+    assert {path for path in session.rglob("*") if path.is_file()} == set(original)
+    assert not list(session.glob(".session_name_*"))
+
+
+def test_rename_rejects_blank_names_and_sessions_that_are_not_finalized(tmp_path):
+    session = _write_session(tmp_path, "completed", "completed", 100)
+    _write_session(tmp_path, "recording", "recording", 200)
+    original = (session / "session.json").read_bytes()
+    with _client(tmp_path) as client:
+        assert client.patch("/api/v1/review/sessions/completed", json={"display_name": "  "}).status_code == 422
+        for key in ("missing", "recording"):
+            assert client.patch(f"/api/v1/review/sessions/{key}", json={"display_name": "測試"}).status_code == 404
+    assert (session / "session.json").read_bytes() == original
+
+
+def test_delete_session_removes_recording_and_both_catalog_entries_only_for_that_session(tmp_path):
+    target = _write_session(tmp_path, "remove(walking)", "completed", 100)
+    other = _write_session(tmp_path, "keep", "interrupted", 200)
+    for directory in (target, other):
+        (directory / "sit_to_stand.csv").write_text("timestamp_ns\n100\n", encoding="utf-8")
+    original_other = {p.relative_to(other): p.read_bytes() for p in other.rglob("*") if p.is_file()}
+    with _client(tmp_path) as client:
+        response = client.delete("/api/v1/review/sessions/remove(walking)")
+        assert response.status_code == 200
+        assert response.json() == {"session_key": "remove(walking)"}
+        assert not target.exists()
+        for route in ("review/sessions", "preprocessing/sessions"):
+            assert [s["session_key"] for s in client.get(f"/api/v1/{route}").json()] == ["keep"]
+        for suffix in ("", "/camera", "/video"):
+            assert client.get(f"/api/v1/review/sessions/remove(walking){suffix}").status_code == 404
+        assert client.delete("/api/v1/review/sessions/remove(walking)").status_code == 404
+    assert {p.relative_to(other): p.read_bytes() for p in other.rglob("*") if p.is_file()} == original_other
+
+
+def test_delete_session_reuses_finalized_path_validation_and_does_not_follow_symlinks(tmp_path):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    recording = _write_session(root, "recording", "recording", 100)
+    external = _write_session(tmp_path, "external", "completed", 200)
+    external_bytes = {p: p.read_bytes() for p in external.rglob("*") if p.is_file()}
+    (root / "linked").symlink_to(external, target_is_directory=True)
+    target = _write_session(root, "remove", "completed", 300)
+    (target / "external-link").symlink_to(external, target_is_directory=True)
+    with _client(root) as client:
+        for key in ("missing", "recording", "linked", "%2E%2E"):
+            assert client.delete(f"/api/v1/review/sessions/{key}").status_code == 404
+        assert recording.exists()
+        assert client.delete("/api/v1/review/sessions/remove").status_code == 200
+    assert not target.exists()
+    assert all(p.read_bytes() == data for p, data in external_bytes.items())
 
 
 def test_review_session_returns_timestamp_aligned_recorded_sources_and_video(tmp_path):
@@ -191,6 +361,8 @@ def test_review_refilters_raw_with_current_display_settings_without_changing_ses
 
     with _client(tmp_path) as client:
         before = client.get("/api/v1/review/sessions/demo").json()
+        selected = client.get("/api/v1/review/sessions/demo?low_hz=10&high_hz=90").json()
+        unchanged = client.get("/api/v1/review/sessions/demo").json()
         response = client.patch("/api/v1/settings", json={
             "waveform_filter": {"low_hz": 20, "high_hz": 100},
         })
@@ -198,6 +370,8 @@ def test_review_refilters_raw_with_current_display_settings_without_changing_ses
         after = client.get("/api/v1/review/sessions/demo").json()
 
     assert before["display_filter"] == {"low_hz": 5.0, "high_hz": 40.0}
+    assert selected["display_filter"] == {"low_hz": 10.0, "high_hz": 90.0}
+    assert unchanged["display_filter"] == before["display_filter"]
     assert after["display_filter"] == {"low_hz": 20.0, "high_hz": 100.0}
     before_display = np.array([row["display_CH1"] for row in before["exg"]])
     after_display = np.array([row["display_CH1"] for row in after["exg"]])

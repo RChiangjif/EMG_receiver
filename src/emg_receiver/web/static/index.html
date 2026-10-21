@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>EMG Receiver</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261019-5">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <nav class="dashboard-tabs" role="tablist" aria-label="Dashboard mode">
@@ -58,10 +58,6 @@
           <label><input id="channel-toggle-4" type="checkbox" data-channel-index="3"> CH4</label>
           <canvas id="waveform-4" class="waveform-canvas" data-waveform-channel="CH4" width="800" height="150" aria-label="CH4 waveform"></canvas>
         </article>
-        <article class="channel-chart acc-chart" data-live-only>
-          <label>ACC <span id="acc-state">WAITING FOR DATA</span></label>
-          <canvas id="acc-waveform" class="waveform-canvas" width="800" height="150" aria-label="ACC X Y Z waveform"></canvas>
-        </article>
       </div>
       <div id="plugin-visualizations" class="plugin-visualizations" data-live-only></div>
       <div id="review-timelines" class="plugin-visualizations"></div>
@@ -90,12 +86,16 @@
           <small>RAW RECORDING AND MODEL INPUT ARE UNAFFECTED</small>
         </form>
         <div id="plugins" class="plugin-list" data-live-only></div>
+        <div id="review-baseline-module" class="plugin" data-review-only>
+          <div><strong>Baseline · CH2 &amp; CH3 RMS</strong><br><small>4–40 Hz · 0.1 s RMS</small></div>
+          <button id="review-baseline-toggle" type="button" aria-pressed="true">DISABLE</button>
+        </div>
         <div id="hip-angle-module" class="plugin" data-review-only>
           <div><strong>HIP ANGLE</strong><br><small>x: TIME (S) · y: ANGLE (0–180°)</small></div>
           <button id="hip-angle-toggle" type="button" aria-pressed="true">DISABLE</button>
         </div>
         <div id="camera-label-module" class="plugin" data-review-only>
-          <div><strong>CAMERA LABEL</strong><br><small>135° SITTING / STANDING · RISING [t−100 ms, t)</small></div>
+          <div><strong>CAMERA LABEL</strong><br><small id="review-label-description">135° SITTING / STANDING · RISING [t−100 ms, t)</small></div>
           <button id="camera-label-toggle" type="button">DISABLE</button>
         </div>
         <div id="review-camera-module" class="plugin" data-review-only>
@@ -116,6 +116,13 @@
           <video id="review-video" muted playsinline hidden></video>
           <canvas id="camera-overlay" aria-label="MediaPipe landmark overlay"></canvas>
         </div>
+        <div class="camera-label-controls" data-live-only>
+          <label for="camera-label-mode">LABEL 儲存方式
+            <select id="camera-label-mode" aria-describedby="camera-label-description"></select>
+          </label>
+          <p id="camera-label-description"></p>
+          <output id="camera-label-state" aria-live="off">—</output>
+        </div>
       </section>
     </aside>
   </main>
@@ -132,7 +139,7 @@
           <span data-signal="CH3">CH3</span><span data-signal="CH4">CH4</span>
           <span data-signal="angle">HIP ANGLE (°)</span><span data-signal="rise">RISE · t = 0</span>
         </div>
-        <p class="preprocessing-window-label">−2 → 0 → +3 S · EMG: LEFT AXIS (mV) · ANGLE: RIGHT AXIS (°)</p>
+        <p class="preprocessing-window-label"><span id="preprocessing-window-range">RISE · t = 0</span> · EMG: LEFT AXIS (mV) · ANGLE: RIGHT AXIS (°)</p>
         <div id="preprocessing-events" aria-label="Aligned rise windows"></div>
       </section>
 
@@ -165,9 +172,13 @@
           <label><input type="checkbox" data-preprocessing-signal="CH3" checked>CH3</label>
           <label><input type="checkbox" data-preprocessing-signal="CH4" checked>CH4</label>
           <label><input type="checkbox" data-preprocessing-signal="angle" checked>HIP ANGLE</label>
+          <span class="preprocessing-feature-label">EMG STATISTICS</span>
+          <table id="preprocessing-feature-channels" class="preprocessing-feature-channels" aria-label="EMG statistics by channel"></table>
         </fieldset>
+        <p id="preprocessing-feature-detail" class="preprocessing-detail">滑動統計依目前濾波結果更新；沿用所選通道顏色，單位 mV。</p>
         <label class="preprocessing-field preprocessing-range-field" for="preprocessing-y-range">EMG Y 軸範圍
           <select id="preprocessing-y-range">
+            <option value="fixed" selected>固定範圍</option>
             <option value="signal">主要波形（1–99 百分位）</option>
             <option value="full">完整範圍（包含尖峰）</option>
           </select>
@@ -177,8 +188,28 @@
         <p class="preprocessing-detail">每個起立事件一張圖；紅線固定在 t = 0。髖角沿用原始姿態計算結果，不套用 EMG preprocessing。</p>
         <p id="preprocessing-status" class="notice" role="status" aria-live="polite">SELECT DATA TO COMPARE</p>
       </section>
+
+      <section id="preprocessing-preview" class="panel preprocessing-preview" aria-label="Epoch fast view">
+        <div class="panel-title"><div><span class="index">03</span><h2>MEDIAPIPE · FAST VIEW</h2></div></div>
+        <p id="epoch-preview-title" class="epoch-preview-title">SELECT AN EPOCH</p>
+        <div class="epoch-preview-frame">
+          <video id="epoch-preview-video" muted playsinline preload="metadata" aria-label="Recorded epoch camera"></video>
+          <canvas id="epoch-preview-overlay" aria-label="Recorded epoch MediaPipe pose"></canvas>
+        </div>
+        <div class="epoch-preview-controls">
+          <button id="epoch-preview-play" type="button" disabled>PLAY</button>
+          <button id="epoch-preview-camera" type="button" aria-pressed="false">SHOW VIDEO</button>
+          <div class="epoch-preview-timeline">
+            <input id="epoch-preview-progress" type="range" step="0.001" value="0" disabled aria-label="Epoch playback position" aria-describedby="epoch-preview-rise-time">
+            <div class="epoch-preview-markers"><span id="epoch-preview-rise-marker" class="epoch-preview-rise-marker" hidden>起立 t = 0</span></div>
+          </div>
+          <span id="epoch-preview-rise-time" class="epoch-preview-rise-time"></span>
+          <output id="epoch-preview-time">t = 0.00 S</output>
+        </div>
+        <p id="epoch-preview-status" class="notice" role="status" aria-live="polite">CLICK FAST VIEW ON AN EPOCH</p>
+      </section>
     </div>
   </section>
-  <script type="module" src="/static/app.js?v=20261019-11"></script>
+  <script type="module" src="/static/app.js"></script>
 </body>
 </html>
