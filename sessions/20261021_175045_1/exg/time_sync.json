@@ -1,0 +1,14 @@
+{
+  "synchronized": false,
+  "sensor_tick_kind": "sample_counter",
+  "fit": {
+    "ns_per_tick": 4163206.899739802,
+    "tick_origin": 12.0,
+    "pc_origin_ns": 344079480448059.06,
+    "accepted_count": 2868,
+    "nominal_ns_per_tick": 4000000.0,
+    "skew_ppm": 40801.724934950376,
+    "source": "host_sample_counter"
+  },
+  "observations": []
+}

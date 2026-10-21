@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "session_id": "20261021_163915_1",
+  "state": "completed",
+  "started_epoch_ns": 1792571955482784283,
+  "started_time": "2026-10-21T16:39:15.482+08:00",
+  "stopped_epoch_ns": 1792571956052291584,
+  "recording_started_perf_ns": 339921068442487,
+  "recording_stopped_perf_ns": 339921637949369,
+  "settings": {
+    "device_name": "EXG_602DE317",
+    "channels": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "sessions_directory": "/home/ray/proj/EMG_receiver/sessions",
+    "plugin_settings": {
+      "camera": {
+        "source": "/dev/video0",
+        "fourcc": "MJPG",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "min_fps": 20,
+        "buffer_size": 2,
+        "mirror": false
+      },
+      "mediapipe_gesture": {
+        "max_hands": 1,
+        "confidence": 0.5
+      },
+      "mediapipe_body_state": {
+        "confidence": 0.7,
+        "label_mode": "bend_knee_to_stand"
+      },
+      "emg_hand_state": {}
+    }
+  },
+  "channels": [
+    "CH1",
+    "CH2",
+    "CH3",
+    "CH4"
+  ],
+  "plugins": [
+    {
+      "id": "camera",
+      "name": "Camera",
+      "version": "1.0.0"
+    }
+  ],
+  "outputs": [
+    "exg/samples.csv",
+    "exg/time_sync.json",
+    "events.ndjson"
+  ],
+  "warnings": [],
+  "failure_reason": null
+}

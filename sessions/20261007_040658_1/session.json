@@ -66,5 +66,15 @@
     "events.ndjson"
   ],
   "warnings": [],
-  "failure_reason": null
+  "failure_reason": null,
+  "deleted_labels": [
+    {
+      "timestamp_ns": "1791317355031027291",
+      "transition_ns": "1791317355158970186"
+    },
+    {
+      "timestamp_ns": "1791317219701858347",
+      "transition_ns": "1791317219926046770"
+    }
+  ]
 }
