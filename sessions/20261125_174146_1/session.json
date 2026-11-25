@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "session_id": "20261125_174146_1",
+  "state": "completed",
+  "started_epoch_ns": 1795599706073746501,
+  "started_time": "2026-11-25T17:41:46.073+08:00",
+  "stopped_epoch_ns": 1795599801781760809,
+  "recording_started_perf_ns": 164999806077362,
+  "recording_stopped_perf_ns": 165095514090428,
+  "settings": {
+    "device_name": "EXG_602DE317",
+    "channels": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "sessions_directory": "/home/ray/proj/EMG_receiver/sessions",
+    "plugin_settings": {
+      "camera": {
+        "source": "/dev/video0",
+        "fourcc": "MJPG",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "min_fps": 20,
+        "buffer_size": 2,
+        "mirror": false
+      },
+      "mediapipe_gesture": {
+        "max_hands": 1,
+        "confidence": 0.5
+      },
+      "mediapipe_body_state": {
+        "confidence": 0.7,
+        "label_mode": "bend_knee_to_stand"
+      },
+      "emg_hand_state": {}
+    }
+  },
+  "channels": [
+    "CH1",
+    "CH2",
+    "CH3",
+    "CH4"
+  ],
+  "plugins": [
+    {
+      "id": "camera",
+      "name": "Camera",
+      "version": "1.0.0"
+    },
+    {
+      "id": "mediapipe_body_state",
+      "name": "Body State",
+      "version": "1.0.0"
+    }
+  ],
+  "outputs": [
+    "exg/samples.csv",
+    "exg/time_sync.json",
+    "events.ndjson"
+  ],
+  "warnings": [],
+  "failure_reason": null,
+  "deleted_labels": [
+    {
+      "timestamp_ns": "1795599707759463146",
+      "transition_ns": "1795599707853319277"
+    },
+    {
+      "timestamp_ns": "1795599745037395240",
+      "transition_ns": "1795599745166647022"
+    },
+    {
+      "timestamp_ns": "1795599799757414820",
+      "transition_ns": "1795599800045532452"
+    }
+  ],
+  "deleted_sit_labels": [
+    {
+      "timestamp_ns": "1795599709741333368",
+      "transition_ns": "1795599709741333368"
+    },
+    {
+      "timestamp_ns": "1795599729966665618",
+      "transition_ns": "1795599730637522680"
+    },
+    {
+      "timestamp_ns": "1795599767053497707",
+      "transition_ns": "1795599767661871292"
+    },
+    {
+      "timestamp_ns": "1795599799149839554",
+      "transition_ns": "1795599799757414820"
+    },
+    {
+      "timestamp_ns": "1795599800045532452",
+      "transition_ns": "1795599800237596729"
+    }
+  ]
+}
