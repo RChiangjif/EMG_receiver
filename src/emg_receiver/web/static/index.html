@@ -131,13 +131,15 @@
     <div class="preprocessing-layout">
       <section class="panel preprocessing-data">
         <div class="panel-title">
-          <div><span class="index">01</span><h1>RISE-ALIGNED DATA</h1></div>
+          <div><span class="index">01</span><h1 id="preprocessing-heading">RISE-ALIGNED DATA</h1></div>
           <span id="preprocessing-count" class="metric">0 RISE WINDOWS</span>
         </div>
         <div class="aligned-legend" aria-label="Waveform legend">
           <span data-signal="CH1">CH1</span><span data-signal="CH2">CH2</span>
           <span data-signal="CH3">CH3</span><span data-signal="CH4">CH4</span>
-          <span data-signal="angle">HIP ANGLE (°)</span><span data-signal="rise">RISE · t = 0</span>
+          <span data-signal="angle">HIP ANGLE (°)</span><span data-signal="knee">KNEE ANGLE (°)</span>
+          <span id="preprocessing-legend-onset" data-signal="rise">RISE · t = 0</span>
+          <span id="preprocessing-legend-transition" data-signal="transition" hidden>- - SITTING／BEND KNEE 狀態開始</span>
         </div>
         <p class="preprocessing-window-label"><span id="preprocessing-window-range">RISE · t = 0</span> · EMG: LEFT AXIS (mV) · ANGLE: RIGHT AXIS (°)</p>
         <div id="preprocessing-events" aria-label="Aligned rise windows"></div>
@@ -146,11 +148,20 @@
       <section class="panel preprocessing-options">
         <div class="panel-title"><div><span class="index">02</span><h2>PREPROCESSING &amp; PLOT</h2></div></div>
         <form id="preprocessing-form">
+          <label class="preprocessing-field" for="preprocessing-event">EVENT
+            <select id="preprocessing-event">
+              <option value="both" selected>並排 · RISE ∥ SIT（上樓 ∥ 下樓）</option>
+              <option value="rise">RISE · 坐 → 站／上樓</option>
+              <option value="sit">SIT · 站 → 坐／下樓</option>
+            </select>
+          </label>
+          <p id="preprocessing-event-detail" class="preprocessing-detail"></p>
           <label class="preprocessing-field" for="preprocessing-pipeline">PREPROCESSING
             <select id="preprocessing-pipeline">
               <option value="raw">RAW</option>
               <option value="display_bandpass" selected>DISPLAY BANDPASS</option>
               <option value="model">MODEL · MEDIAN + 5–70 Hz</option>
+              <option value="erp_bandpass">ERP · 4–40 Hz ZERO-PHASE</option>
             </select>
           </label>
           <p id="preprocessing-detail" class="preprocessing-detail"></p>
@@ -172,6 +183,7 @@
           <label><input type="checkbox" data-preprocessing-signal="CH3" checked>CH3</label>
           <label><input type="checkbox" data-preprocessing-signal="CH4" checked>CH4</label>
           <label><input type="checkbox" data-preprocessing-signal="angle" checked>HIP ANGLE</label>
+          <label><input type="checkbox" data-preprocessing-signal="knee" checked>KNEE ANGLE</label>
           <span class="preprocessing-feature-label">EMG STATISTICS</span>
           <table id="preprocessing-feature-channels" class="preprocessing-feature-channels" aria-label="EMG statistics by channel"></table>
         </fieldset>
@@ -185,7 +197,7 @@
         </label>
         <label class="preprocessing-scale"><input id="preprocessing-shared-scale" type="checkbox">所有圖使用相同 EMG 振幅刻度</label>
         <p class="preprocessing-detail">各圖可用 Y ×2／×4／×8 放大；超出 Y 軸的點會標示數量。選擇完整範圍、Y ×1 可查看所有尖峰。</p>
-        <p class="preprocessing-detail">每個起立事件一張圖；紅線固定在 t = 0。髖角沿用原始姿態計算結果，不套用 EMG preprocessing。</p>
+        <p class="preprocessing-detail">每個事件一張圖；紅線固定在 t = 0。髖角、膝角沿用原始姿態計算結果（樓梯模式的膝角取左右較小者），不套用 EMG preprocessing。</p>
         <p id="preprocessing-status" class="notice" role="status" aria-live="polite">SELECT DATA TO COMPARE</p>
       </section>
 
@@ -201,7 +213,7 @@
           <button id="epoch-preview-camera" type="button" aria-pressed="false">SHOW VIDEO</button>
           <div class="epoch-preview-timeline">
             <input id="epoch-preview-progress" type="range" step="0.001" value="0" disabled aria-label="Epoch playback position" aria-describedby="epoch-preview-rise-time">
-            <div class="epoch-preview-markers"><span id="epoch-preview-rise-marker" class="epoch-preview-rise-marker" hidden>起立 t = 0</span></div>
+            <div class="epoch-preview-markers"><span id="epoch-preview-rise-marker" class="epoch-preview-rise-marker" hidden>t = 0</span></div>
           </div>
           <span id="epoch-preview-rise-time" class="epoch-preview-rise-time"></span>
           <output id="epoch-preview-time">t = 0.00 S</output>

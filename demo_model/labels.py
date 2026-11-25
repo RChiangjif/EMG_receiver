@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from emg_receiver.body_labels import (
-    BEND_KNEE_TO_STAND, DEFAULT_LABEL_MODE, BEND_KNEE, SITTING, STANDING, UNKNOWN,
+    BEND_KNEE_TO_STAND, DEFAULT_LABEL_MODE, BEND_KNEE, LABEL_MODES, SITTING, STANDING, UNKNOWN,
     STANDING_KNEE_ANGLE_DEGREES, bent_knee_state, body_state_from_knee_angle,
 )
 from emg_receiver.recording.sit_to_stand import BendKneeToStandingDetector, SitToStandDetector
@@ -40,10 +40,56 @@ def recorded_label_transitions(observations: Iterable[PoseObservation], label_mo
     detector = BendKneeToStandingDetector() if label_mode == BEND_KNEE_TO_STAND else SitToStandDetector()
     events = []
     for observation in observations:
-        onset = detector.observe(observation.timestamp_ns, observation.state, observation.hip_angle)
+        onset = detector.observe(
+            observation.timestamp_ns, observation.state, observation.hip_angle, observation.knee_angle,
+        )
         if onset is not None:
             events.append((onset, observation.timestamp_ns))
     return events
+
+
+def stand_to_sit_events(
+    observations: Iterable[PoseObservation], label_mode: str = DEFAULT_LABEL_MODE,
+) -> list[tuple[int, int]]:
+    """(onset_ns, transition_ns) for every STANDING -> lowered-state change.
+
+    The lowered state is SITTING in the sit mode and BEND_KNEE (a stairs step
+    down) in the bend-knee mode; each mode has its own lookback and hip
+    threshold. The transition is the first lowered frame whose previous known
+    frame is STANDING; UNKNOWN frames in between are skipped when that
+    STANDING frame lies within the lookback. The onset is the earliest frame in
+    the lookback whose hip angle is below the onset threshold, else the
+    transition itself.
+    """
+    lowering = LABEL_MODES[label_mode]["lowering"]
+    to_state, lookback_ns = lowering["to_state"], lowering["lookback_ns"]
+    threshold = lowering["onset_hip_degrees"]
+    values = tuple(observations)
+    events = []
+    previous: PoseObservation | None = None
+    for index, observation in enumerate(values):
+        if observation.state == UNKNOWN:
+            continue
+        transition_ns = observation.timestamp_ns
+        if (
+            previous is not None and previous.state == STANDING and observation.state == to_state
+            and transition_ns - previous.timestamp_ns <= lookback_ns
+        ):
+            start = index
+            while start > 0 and values[start - 1].timestamp_ns >= transition_ns - lookback_ns:
+                start -= 1
+            onset_ns = next((
+                item.timestamp_ns for item in values[start:index + 1]
+                if item.hip_angle is not None and item.hip_angle < threshold
+            ), transition_ns)
+            events.append((onset_ns, transition_ns))
+        previous = observation
+    return events
+
+
+def apply_sit_deletions(events: Iterable[tuple[int, int]], manifest: dict) -> list[tuple[int, int]]:
+    deleted = {int(item["transition_ns"]) for item in manifest.get("deleted_sit_labels", [])}
+    return [(onset, transition) for onset, transition in events if transition not in deleted]
 
 
 def apply_label_deletions(labels: LabelResult, manifest: dict) -> LabelResult:

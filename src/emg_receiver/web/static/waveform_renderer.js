@@ -171,10 +171,14 @@ export class WaveformRenderer {
   liveTimeMs() {
     if (this.store?.latestExgTimestampNs != null) {
       const nowMs = this.monotonicNow();
-      // Anchor once per stream. Packet arrival and clock-fit corrections must
-      // not move the time axis or reposition samples already on screen.
+      // Anchor once per stream to the host time at which the latest packet
+      // arrived, not to its sample time: each new sample then starts left of
+      // the right edge by its own transport delay and moves left from there.
+      // Later packets and clock-fit corrections never move the time axis.
       this._liveClock ??= {
-        sourceMs: this._timestampMs(this.store.latestExgTimestampNs),
+        sourceMs: this._timestampMs(
+          this.store.latestExgHostArrivalNs ?? this.store.latestExgTimestampNs,
+        ),
         arrivalMs: this.store.latestExgArrivalMs ?? nowMs,
       };
       return this._liveClock.sourceMs + nowMs - this._liveClock.arrivalMs;

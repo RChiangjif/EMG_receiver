@@ -10,7 +10,7 @@ from emg_receiver.core.models import IndexedExgBatch
 
 MAGIC = b"EWV1"
 EXG_KIND = 1
-HEADER = struct.Struct("<4sBBHIHHQQ")
+HEADER = struct.Struct("<4sBBHIHHQQQ")
 UINT16_MAX = (1 << 16) - 1
 UINT32_MAX = (1 << 32) - 1
 UINT64_MAX = (1 << 64) - 1
@@ -23,6 +23,7 @@ def _validate_common(
     sample_rate: int,
     first_sample_index: int,
     first_timestamp_ns: int,
+    host_arrival_ns: int,
 ) -> None:
     if not 0 < sample_count <= UINT16_MAX:
         raise ValueError("sample count must fit uint16 and be nonzero")
@@ -34,6 +35,8 @@ def _validate_common(
         raise ValueError("first sample index must fit uint64")
     if not 0 <= first_timestamp_ns <= UINT64_MAX:
         raise ValueError("first timestamp must fit uint64")
+    if not 0 <= host_arrival_ns <= UINT64_MAX:
+        raise ValueError("host arrival time must fit uint64")
 
 
 def _validate_channels(channel_indices: tuple[int, ...]) -> None:
@@ -54,6 +57,7 @@ def encode_exg_frame(
     sample_rate: int,
     first_sample_index: int,
     first_timestamp_ns: int = 0,
+    host_arrival_ns: int = 0,
 ) -> bytes:
     _validate_channels(channel_indices)
     array = np.asarray(values)
@@ -66,6 +70,7 @@ def encode_exg_frame(
         sample_rate=sample_rate,
         first_sample_index=first_sample_index,
         first_timestamp_ns=first_timestamp_ns,
+        host_arrival_ns=host_arrival_ns,
     )
     channel_mask = sum(1 << index for index in channel_indices)
     header = HEADER.pack(
@@ -78,6 +83,7 @@ def encode_exg_frame(
         0,
         first_sample_index,
         first_timestamp_ns,
+        host_arrival_ns,
     )
     payload = np.ascontiguousarray(array, dtype="<f4").tobytes(order="C")
     return header + payload
@@ -188,7 +194,7 @@ class LiveWaveformEncoder:
         return {
             "type": "reset" if reset else "hello",
             "protocol": MAGIC.decode("ascii"),
-            "version": 1,
+            "version": 2,
             "exg_sample_rate": self.sample_rate,
             "channels": list(self.channel_indices),
             "channel_mask": sum(1 << index for index in self.channel_indices),
@@ -221,4 +227,5 @@ class LiveWaveformEncoder:
             sample_rate=self.sample_rate,
             first_sample_index=indexed.first_sample_index,
             first_timestamp_ns=indexed.first_timestamp_ns,
+            host_arrival_ns=indexed.host_arrival_ns,
         )

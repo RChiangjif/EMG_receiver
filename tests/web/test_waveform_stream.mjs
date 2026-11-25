@@ -25,10 +25,11 @@ function frame({
   sampleRate = 250,
   firstIndex = 9_007_199_254_740_999n,
   firstTimestampNs = 1_800_000_000_123_456_789n,
+  hostArrivalNs = 1_800_000_000_223_456_789n,
 } = {}) {
   const sampleCount = values[0].length;
   const bytesPerValue = kind === 1 ? 4 : 2;
-  const buffer = new ArrayBuffer(32 + values.length * sampleCount * bytesPerValue);
+  const buffer = new ArrayBuffer(40 + values.length * sampleCount * bytesPerValue);
   const view = new DataView(buffer);
   [...'EWV1'].forEach((character, index) => view.setUint8(index, character.charCodeAt(0)));
   view.setUint8(4, kind);
@@ -39,7 +40,8 @@ function frame({
   view.setUint16(14, 0, true);
   view.setBigUint64(16, firstIndex, true);
   view.setBigUint64(24, firstTimestampNs, true);
-  let offset = 32;
+  view.setBigUint64(32, hostArrivalNs, true);
+  let offset = 40;
   for (const channel of values) {
     for (const value of channel) {
       if (kind === 1) view.setFloat32(offset, value, true);
@@ -88,7 +90,7 @@ function hello(overrides = {}) {
   return {
     type: 'hello',
     protocol: 'EWV1',
-    version: 1,
+    version: 2,
     exg_sample_rate: 250,
     channels: [0],
     channel_mask: 1,
@@ -154,10 +156,14 @@ test('tracks the latest source timestamp and arrival time for EXG', () => {
     values: [[1, 2, 3]],
     firstIndex: 0n,
     firstTimestampNs: 1_000_000_000n,
+    hostArrivalNs: 2_700_000_000n,
     sampleRate: 2,
   })), 10);
   assert.equal(store.latestExgTimestampNs, 2_000_000_000n);
+  assert.equal(store.latestExgHostArrivalNs, 2_700_000_000n);
   assert.equal(store.latestExgArrivalMs, 10);
+  store.reset();
+  assert.equal(store.latestExgHostArrivalNs, null);
 });
 
 test('retains every source timestamp when received indexes are contiguous across a time gap', () => {

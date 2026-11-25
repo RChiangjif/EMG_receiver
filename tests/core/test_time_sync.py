@@ -1,9 +1,12 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from emg_receiver.core.time_sync import (
     AmbiguousTickGap,
+    ArrivalFloor,
+    ClockFit,
     NoSyncObservations,
     PacketClockEstimator,
     SampleCounterClock,
@@ -89,6 +92,31 @@ class TimeSyncTests(unittest.TestCase):
         self.assertEqual(fit.accepted_count, 8)
         self.assertAlmostEqual(fit.ns_per_tick, 31_250.0, places=3)
         self.assertAlmostEqual(fit.pc_ns(10_032), 1_001_000_000, delta=1)
+
+    def test_arrival_floor_shifts_fit_to_fastest_recent_packet(self):
+        fit = ClockFit(1_000_000.0, 0.0, 0.0, 1, 1_000_000.0)
+        floor = ArrivalFloor(window_ns=10_000_000_000)
+        # Ticks map 900 ms before arrival, plus 5-40 ms of transport.
+        floor.add(1_000, 1_940_000_000)
+        floor.add(2_000, 2_905_000_000)
+        floor.add(3_000, 3_925_000_000)
+
+        offset = floor.offset_ns(fit)
+
+        self.assertEqual(offset, 905_000_000)
+        self.assertEqual(replace(fit, arrival_offset_ns=offset).pc_ns(2_000), 2_905_000_000)
+
+    def test_arrival_floor_forgets_old_packets_and_never_moves_samples_earlier(self):
+        fit = ClockFit(1_000_000.0, 0.0, 0.0, 1, 1_000_000.0)
+        floor = ArrivalFloor(window_ns=1_000_000_000)
+        floor.add(1_000, 1_005_000_000)
+        floor.add(3_000, 3_900_000_000)
+        self.assertEqual(floor.offset_ns(fit), 900_000_000)
+
+        floor.reset()
+        self.assertEqual(floor.offset_ns(fit), 0)
+        floor.add(1_000, 999_000_000)
+        self.assertEqual(floor.offset_ns(fit), 0)
 
     def test_low_rtt_fit_and_epoch_anchor(self):
         base = 1_000_000_000_000

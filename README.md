@@ -38,6 +38,15 @@ Python 啟動網站。裝置尚未 shared 時才會跳出 Windows UAC；已 shar
 會自動重啟，既有頁面也會在新 process 就緒時自行重新載入，不必再次執行 `make`。
 USB attach 只在最初執行 `make dev` 時發生，不會在每次 reload 重跑。
 
+WSL 內建的對時會讓 Linux 時鐘跟著 Windows 時鐘走。Ubuntu 另外啟用的
+systemd-timesyncd 則對準網路時間；兩者不一致時會互相拉扯，讓時鐘快 8% 並每 30
+秒左右往回跳 2 秒多，造成畫面卡頓與時間對齊錯誤。`make dev`／`make attach-usb`
+偵測到這個狀況時會提示，每台電腦執行一次即可修正：
+
+```bash
+make fix-wsl-clock
+```
+
 > 開發 reload 會正常關閉舊 process；若當時正在錄製，該 session 會以 interrupted
 > 完成收尾。需要不中斷的實機錄製時，請勿同時修改原始碼。
 
@@ -203,6 +212,32 @@ Review 與模型資料集重新計算時也會排除它。原始 EMG、影片及
 會暫停預覽。
 所有流程先處理完整 session 再切視窗，保留既有濾波歷史；波形比較只讀錄製資料。
 
+`EVENT` 可切換 `RISE`（坐 → 站）與 `SIT`（站 → 坐）。坐下事件由
+`plugins/mediapipe_body_state/predictions.csv` 即時推算：找到 STANDING 之後第一個
+SITTING 影格（中間短暫的 UNKNOWN 會略過，前一個 STANDING 須在 1.5 秒內），
+往前 1.5 秒內髖角第一次 < 160° 的影格就是 t = 0；若都沒有低於 160°，則以 SITTING 影格為 t = 0。
+SIT epoch 一樣切 −1 到 +4 秒，另以淡紅虛線標出進入 SITTING 的時間、右側角度軸標出 160° 參考線。
+刪除 SIT epoch 只在 `session.json` 的 `deleted_sit_labels` 留下紀錄，不改動 `sit_to_stand.csv`。
+`ERP · 4–40 Hz ZERO-PHASE` 流程以 4 階 Butterworth 對整段錄製前後各濾一次（無相位延遲），
+與下方 ERP 圖使用同一個濾波。
+
+起立／坐下 ERP（CH1–CH4 疊圖，平均 ± SEM）：
+
+```bash
+PYTHONPATH=src:. .venv/bin/python -m emg_receiver.tools.plot_erp 20261125_163953_1
+```
+
+輸出 `sessions/<session>/analysis/erp_rise.png`、`erp_sit.png` 與對應的 CSV（每個時間點的平均與 SEM，mV）。
+epoch 與 Preprocessing 頁的 RISE／SIT 視窗相同，已刪除的 label 不列入；兩張圖使用相同 Y 軸。
+可一次給多個 session 合併平均，此時需指定 `--output-dir`。
+加 `--signal rms` 改畫 Preprocessing 頁的 0.1 秒滑動 RMS，輸出 `erp_rms_*.png`、CSV 與左右並排圖；
+樓梯模式的檔名為 `step_up`／`step_down`。
+
+錄製結束（STOP）與在 Preprocessing 刪除 epoch 後，server 會在背景自動重畫該 session 的 RMS ERP，
+不必手動執行；連續刪除會合併處理，最後一定依最新的 label 重畫。某事件的 epoch 全刪光時，舊圖與並排圖會一併移除。
+沒有 `sit_to_stand.csv`（未開相機）的錄製會略過。畫圖需要 matplotlib，已列入相依套件，
+舊環境請重新執行 `make install`。
+
 Review 與 Preprocessing 的顯示選項、session 選擇與播放位置會保存在瀏覽器，
 切換 mode 或重新整理後保留。包含濾波、通道與統計 overlay、相機影像開關；
 Review 的 Hip Angle／Camera Label 開關也會記憶。返回錄製片段時保留位置並暫停，
@@ -323,7 +358,10 @@ sessions/<session-id>/
 ```
 
 EXG CSV 的 `timestamp_ns` 由 sensor tick、SY01/SR01 fit 與 host epoch anchor 產生；
-camera frames 與模型結果也使用 Unix nanosecond，可直接對齊。協定細節見
+camera frames 與模型結果也使用 Unix nanosecond，可直接對齊。目前韌體的 TS01 tick
+比 SR01 時間早約 0.9 秒（點電極時波形其實立即反應），因此 fit 另外加上
+`arrival_offset_ns`：取最近 10 秒封包中「抵達時間減最新樣本時間」的最小值，讓最快
+抵達的封包延遲為 0，並寫入 `exg/time_sync.json`。韌體修正後這個值會自動降到幾毫秒。協定細節見
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。Camera 的 `timing.json` 會保留要求值與
 實際 negotiated resolution／FPS／codec；`predictions_20hz.csv` 是舊分析流程可用的
 固定 20 Hz nearest-observation 相容輸出。

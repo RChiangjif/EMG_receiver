@@ -142,7 +142,9 @@ export class EpochPreview {
       this.progress.max = String((this.endNs - onset) / 1_000_000_000);
       this.riseMarker.style.left = `${(onset - this.startNs) / (this.endNs - this.startNs) * 100}%`;
       this.riseMarker.hidden = onset < this.startNs || onset > this.endNs;
-      this.riseTime.textContent = `起立 t = 0.00 S · 影片 ${((onset - Number(frames[0].timestamp_ns)) / 1_000_000_000).toFixed(2)} S`;
+      const eventName = window.event_name ?? '起立';
+      this.riseMarker.textContent = `${eventName} t = 0`;
+      this.riseTime.textContent = `${eventName} t = 0.00 S · 影片 ${((onset - Number(frames[0].timestamp_ns)) / 1_000_000_000).toFixed(2)} S`;
       this.pendingSeek = true;
       if (this.sessionKey !== key) {
         this.sessionKey = key;

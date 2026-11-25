@@ -25,6 +25,7 @@ class WaveformFrameCodecTests(unittest.TestCase):
             sample_rate=250,
             first_sample_index=10,
             first_timestamp_ns=1_800_000_000_123_456_789,
+            host_arrival_ns=1_800_000_000_223_456_789,
         )
 
         self.assertEqual(
@@ -39,6 +40,7 @@ class WaveformFrameCodecTests(unittest.TestCase):
                 0,
                 10,
                 1_800_000_000_123_456_789,
+                1_800_000_000_223_456_789,
             ),
         )
 
@@ -57,8 +59,8 @@ class WaveformFrameCodecTests(unittest.TestCase):
             sample_rate=250,
             first_sample_index=13,
         )
-        self.assertEqual(len(one_channel), 32 + 13 * 4)
-        self.assertEqual(len(two_channels), 32 + 2 * 13 * 4)
+        self.assertEqual(len(one_channel), 40 + 13 * 4)
+        self.assertEqual(len(two_channels), 40 + 2 * 13 * 4)
 
     def test_exg_frame_has_fixed_header_and_channel_major_float32_payload(self):
         values = np.array([[1.25, -2.5], [3.5, 4.75]], dtype=np.float64)
@@ -71,13 +73,13 @@ class WaveformFrameCodecTests(unittest.TestCase):
             first_sample_index=123_456,
         )
 
-        self.assertEqual(len(frame), 32 + 4 * 4)
+        self.assertEqual(len(frame), 40 + 4 * 4)
         self.assertEqual(
             HEADER.unpack_from(frame),
-            (b"EWV1", 1, 0b0101, 2, 7, 250, 0, 123_456, 0),
+            (b"EWV1", 1, 0b0101, 2, 7, 250, 0, 123_456, 0, 0),
         )
         self.assertEqual(
-            np.frombuffer(frame, dtype="<f4", offset=32).tolist(),
+            np.frombuffer(frame, dtype="<f4", offset=40).tolist(),
             [1.25, -2.5, 3.5, 4.75],
         )
 
@@ -248,13 +250,14 @@ class LiveWaveformEncoderTests(unittest.TestCase):
             source.first_sample_index,
             source.batch,
             1_800_000_000_123_456_789,
+            1_800_000_000_623_456_789,
         )
 
         frame = encoder.encode_exg(timestamped)
 
         self.assertEqual(
-            HEADER.unpack_from(frame)[-1],
-            1_800_000_000_123_456_789,
+            HEADER.unpack_from(frame)[-2:],
+            (1_800_000_000_123_456_789, 1_800_000_000_623_456_789),
         )
 
     def test_session_skips_exg_when_all_channels_are_disabled(self):

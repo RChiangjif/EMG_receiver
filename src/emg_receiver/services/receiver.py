@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import time
 from typing import Any
@@ -30,6 +30,7 @@ from emg_receiver.core.protocol import (
 )
 from emg_receiver.core.time_sync import (
     AmbiguousTickGap,
+    ArrivalFloor,
     ClockFit,
     PacketClockEstimator,
     SampleCounterClock,
@@ -92,6 +93,7 @@ class ReceiverService:
         # an unwrapper makes BLE delivery order look like a device clock fault.
         self.time_sync = TimeSyncRuntime(sync_config)
         self.packet_clock = PacketClockEstimator(sync_config.sensor_tick_hz)
+        self.arrival_floor = ArrivalFloor()
         self.sample_clock = SampleCounterClock(waveform.sample_rate)
         before_ns = time.perf_counter_ns()
         epoch_ns = time.time_ns()
@@ -252,6 +254,7 @@ class ReceiverService:
         self.tick_unwrapper = TickUnwrapper(self.time_sync.config.sensor_tick_hz)
         self.time_sync.reset()
         self.packet_clock.reset()
+        self.arrival_floor.reset()
         self.sample_clock.reset()
         self._last_counter = None
         self._last_legacy_payload = None
@@ -415,10 +418,12 @@ class ReceiverService:
                     # Rebuild packet timing from the live side of that boundary,
                     # but keep the live waveform and its completed warm-up.
                     self.packet_clock.reset()
+                    self.arrival_floor.reset()
                 self._last_tick = ticks[-1]
                 self._last_counter = int(decoded.counters[-1])
                 self._last_packet_span = packet_span
                 self.packet_clock.add(ticks[-1], message.received_perf_ns)
+                self.arrival_floor.add(ticks[-1], message.received_perf_ns)
                 batch = ExgBatch(
                     sensor_ticks=np.asarray(ticks, dtype=np.uint64),
                     counters=decoded.counters,
@@ -457,6 +462,11 @@ class ReceiverService:
                     self.display_epoch_anchor[0],
                     self.display_epoch_anchor[1],
                     clock_fit.pc_ns(int(batch.sensor_ticks[0])),
+                ),
+                anchor_epoch_ns(
+                    self.display_epoch_anchor[0],
+                    self.display_epoch_anchor[1],
+                    batch.received_perf_ns,
                 ),
             ),
         )
@@ -524,9 +534,14 @@ class ReceiverService:
             return self.sample_clock.fit()
         if self.time_sync.ready:
             try:
-                return self.time_sync.fit()
+                fit = self.time_sync.fit()
             except ValueError:
                 pass
+            else:
+                # The firmware's TS01 ticks run ~0.9 s early against SR01
+                # time (a tap on an electrode shows up at once), so place
+                # samples by when packets actually arrive.
+                return replace(fit, arrival_offset_ns=self.arrival_floor.offset_ns(fit))
         return self.packet_clock.fit()
 
     async def _interrupt_recording(self, reason: str) -> None:

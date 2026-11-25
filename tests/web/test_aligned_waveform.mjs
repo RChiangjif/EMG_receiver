@@ -132,3 +132,50 @@ test('one canvas overlays four channels, hip angle with gaps, and the red onset 
   }
   assert.equal(strokes.some((stroke) => stroke.color === SIGNAL_COLORS.CH4), false);
 });
+
+test('sit windows mark the SITTING transition and the 160 degree onset threshold', () => {
+  const strokes = [];
+  const labels = [];
+  let path = [];
+  const context = {
+    setTransform() {}, fillRect() {}, beginPath() { path = []; }, moveTo(x, y) { path.push([x, y]); },
+    lineTo(x, y) { path.push([x, y]); }, stroke() { strokes.push({ color: this.strokeStyle, path }); },
+    fillText(text) { labels.push(text); }, save() {}, restore() {}, rect() {}, clip() {}, setLineDash() {},
+  };
+  const canvas = { clientWidth: 604, clientHeight: 200, getContext: () => context };
+  const window = {
+    start_seconds: -1, end_seconds: 4, time_s: [], channels: {}, hip_time_s: [], hip_angle: [],
+    transition_s: 0.5, onset_hip_degrees: 160,
+  };
+  drawAlignedWaveform(canvas, window, { channels: [], range: [-1, 1], pixelRatio: 1 });
+  const geometry = alignedGeometry(604, 200, [-1, 1], window);
+  const transition = strokes.find(({ color }) => color === SIGNAL_COLORS.transition);
+  assert.deepEqual(transition.path.map(([x]) => x), [geometry.x(0.5), geometry.x(0.5)]);
+  assert.ok(strokes.some(({ path: points }) => points.length === 2
+    && points.every(([, y]) => y === geometry.angleY(160))));
+  assert.ok(labels.includes('160'));
+});
+
+test('the knee angle is an optional dash-dot trace on the angle axis, sharing the pose clock', () => {
+  const strokes = [];
+  let path = [];
+  let dash = [];
+  const context = {
+    setTransform() {}, fillRect() {}, fillText() {}, save() {}, restore() {}, clip() {}, rect() {},
+    setLineDash(value) { dash = [...value]; }, beginPath() { path = []; },
+    moveTo(x, y) { path.push(['move', x, y]); }, lineTo(x, y) { path.push(['line', x, y]); },
+    stroke() { strokes.push({ color: this.strokeStyle, path: [...path], dash }); },
+  };
+  const canvas = { clientWidth: 604, clientHeight: 200, getContext: () => context };
+  const window = {
+    start_seconds: -1, end_seconds: 4, time_s: [], channels: {},
+    hip_time_s: [-1, 0, 4], hip_angle: [170, 160, 175], knee_angle: [90, null, 180],
+  };
+  drawAlignedWaveform(canvas, window, { channels: [], range: [-1, 1], pixelRatio: 1 });
+  assert.equal(strokes.some((stroke) => stroke.color === SIGNAL_COLORS.knee), false, 'off by default');
+  drawAlignedWaveform(canvas, window, { channels: [], range: [-1, 1], pixelRatio: 1, showAngle: false, showKnee: true });
+  const knee = strokes.find((stroke) => stroke.color === SIGNAL_COLORS.knee);
+  assert.deepEqual(knee.dash, [8, 3, 2, 3]);
+  const geometry = alignedGeometry(604, 200, [-1, 1], window);
+  assert.deepEqual(knee.path, [['move', geometry.x(-1), geometry.angleY(90)], ['move', geometry.x(4), geometry.angleY(180)]]);
+});

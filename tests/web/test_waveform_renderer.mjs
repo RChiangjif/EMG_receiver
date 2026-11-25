@@ -319,6 +319,33 @@ test('live time advances between packets independently of wall-clock changes', (
   assert.deepEqual(renderer.timeRange(), { startMs: 25_000, endMs: 30_000 });
 });
 
+test('live axis starts each sample left of the edge by its transport delay', () => {
+  let clockMs = 2_000;
+  const store = {
+    // Newest sample was taken at 10.0 s but reached the host at 11.5 s.
+    latestExgTimestampNs: 10_000_000_000n,
+    latestExgHostArrivalNs: 11_500_000_000n,
+    latestExgArrivalMs: clockMs,
+  };
+  const renderer = new WaveformRenderer({ store, monotonicNow: () => clockMs });
+  const geometry = { left: 0, plotWidth: 100 };
+
+  assert.deepEqual(renderer.timeRange(), { startMs: 6_500, endMs: 11_500 });
+  // 1.5 s of delay on a 5 s window: 30% of the width left of the right edge.
+  assert.equal(renderer._sourceX(geometry, 10_000_000_000n), 70);
+
+  clockMs += 500;
+  assert.equal(renderer._sourceX(geometry, 10_000_000_000n), 60);
+
+  // A later packet with only 0.2 s of delay starts nearer the edge without
+  // moving the axis or the samples already on screen.
+  store.latestExgTimestampNs = 11_800_000_000n;
+  store.latestExgHostArrivalNs = 12_000_000_000n;
+  store.latestExgArrivalMs = clockMs;
+  assert.equal(renderer._sourceX(geometry, 11_800_000_000n), 96);
+  assert.equal(renderer._sourceX(geometry, 10_000_000_000n), 60);
+});
+
 test('live rendering uses the source clock after a stream reset or replacement', () => {
   const renderer = new WaveformRenderer({ now: () => 99_000, monotonicNow: () => 400 });
   assert.deepEqual(renderer.timeRange(), { startMs: 94_000, endMs: 99_000 });

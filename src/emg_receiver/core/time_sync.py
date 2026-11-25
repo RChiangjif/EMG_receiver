@@ -1,5 +1,6 @@
 """PC-side clock alignment for the TS01 / SY01 / SR01 protocol."""
 
+from collections import deque
 from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from pathlib import Path
@@ -122,13 +123,18 @@ class ClockFit:
     accepted_count: int
     nominal_ns_per_tick: float = NOMINAL_NS_PER_TICK
     source: str = "sync"
+    # Added to every mapped time; see ArrivalFloor.
+    arrival_offset_ns: int = 0
 
     @property
     def skew_ppm(self) -> float:
         return (self.ns_per_tick / self.nominal_ns_per_tick - 1) * 1_000_000
 
     def pc_ns(self, tick: float) -> int:
-        return round(self.pc_origin_ns + (tick - self.tick_origin) * self.ns_per_tick)
+        return (
+            round(self.pc_origin_ns + (tick - self.tick_origin) * self.ns_per_tick)
+            + self.arrival_offset_ns
+        )
 
 
 def fit_clock(observations, lowest_rtt_fraction, tick_hz=NOMINAL_TICK_HZ):
@@ -165,6 +171,42 @@ def fit_clock(observations, lowest_rtt_fraction, tick_hz=NOMINAL_TICK_HZ):
     elif not isfinite(ns_per_tick) or ns_per_tick <= 0:
         raise NoSyncObservations("Clock observations do not produce an increasing time model")
     return ClockFit(ns_per_tick, tick_origin, pc_origin_ns, len(accepted), nominal_ns_per_tick)
+
+
+class ArrivalFloor:
+    """How far a tick-to-host clock maps samples earlier than they arrive.
+
+    A sample cannot reach the host before it is taken, so the smallest
+    (arrival - mapped time of the packet's newest sample) over recent packets
+    is how early the mapped times run, plus the fastest packet's transport
+    latency (a few ms). The EXG firmware's TS01 ticks run about 0.9 s early
+    against its SY01/SR01 replies; shifting by this floor places the fastest
+    recent packet at zero delay. With correct ticks the floor is just that
+    transport latency, so the correction stays a few ms.
+    """
+
+    def __init__(self, window_ns: int = 10_000_000_000):
+        if window_ns <= 0:
+            raise ValueError("window_ns must be positive")
+        self.window_ns = window_ns
+        self._points: deque[tuple[int, int]] = deque()
+
+    def reset(self) -> None:
+        self._points.clear()
+
+    def add(self, newest_tick: int, received_perf_ns: int) -> None:
+        self._points.append((newest_tick, received_perf_ns))
+        cutoff = received_perf_ns - self.window_ns
+        while self._points[0][1] < cutoff:
+            self._points.popleft()
+
+    def offset_ns(self, fit: "ClockFit") -> int:
+        """Floor against fit, which must not already carry an offset."""
+        if not self._points:
+            return 0
+        floor = min(arrival - fit.pc_ns(tick) for tick, arrival in self._points)
+        # Never move samples earlier than the clock exchange places them.
+        return max(0, floor)
 
 
 class PacketClockEstimator:

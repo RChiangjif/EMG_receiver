@@ -236,6 +236,7 @@ class MediaPipeBodyStatePlugin:
                 observation.timestamp_ns,
                 observation.state,
                 observation.hip_angle,
+                observation.knee_angle,
             )
             if onset_ns is not None:
                 self._rise_timestamps_ns.append(onset_ns)

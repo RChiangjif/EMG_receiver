@@ -717,6 +717,58 @@ class ReceiverServiceTests(unittest.IsolatedAsyncioTestCase):
             receiver.clock_fit().pc_ns(1_000),
         )
         self.assertEqual(live.first_timestamp_ns, expected)
+        # Arrival uses the same epoch anchor, so the browser can derive delay.
+        self.assertEqual(live.host_arrival_ns, 2_001_000_000)
+
+    async def test_sync_clock_places_newest_samples_at_their_arrival(self):
+        # The firmware's TS01 ticks run ~0.9 s early against SR01 time, so
+        # the fastest recent packet sets where samples sit on the host clock.
+        bus = EventBus()
+        live_subscription = bus.subscribe("waveform.exg", capacity=4)
+        receiver = ReceiverService(
+            bus=bus,
+            waveform=WaveformService(apply_filter=False),
+            sync_config=SYNC_CONFIG,
+        )
+        receiver.time_sync.observations.append(
+            SyncObservation(1, 1_000_000, 10_000, 10_000, 1_020_000, 0)
+        )
+        receiver.time_sync.ready = True
+        receiver.epoch_anchor = (2_000_000_000, 0)
+        receiver.display_epoch_anchor = receiver.epoch_anchor
+        raw = receiver.time_sync.fit()
+        slow_arrival = raw.pc_ns(2_572) + 950_000_000
+        fast_arrival = raw.pc_ns(4_275) + 900_000_000
+
+        with patch(
+            "emg_receiver.services.receiver.time.perf_counter_ns",
+            return_value=slow_arrival,
+        ):
+            receiver.handle_notification(None, ts01_frame())
+        with patch(
+            "emg_receiver.services.receiver.time.perf_counter_ns",
+            return_value=fast_arrival,
+        ):
+            receiver.handle_notification(
+                None,
+                ts01_frame(first_tick=2_703, last_tick=4_275, first_counter=14),
+            )
+
+        fit = receiver.clock_fit()
+        self.assertEqual(fit.arrival_offset_ns, 900_000_000)
+        self.assertEqual(fit.pc_ns(4_275), fast_arrival)
+        self.assertEqual(fit.pc_ns(2_572), slow_arrival - 50_000_000)
+        first = live_subscription.get_nowait()
+        second = live_subscription.get_nowait()
+        # Each batch is placed with the clock known when it arrived.
+        self.assertEqual(
+            first.first_timestamp_ns,
+            anchor_epoch_ns(2_000_000_000, 0, raw.pc_ns(1_000) + 950_000_000),
+        )
+        self.assertEqual(
+            second.first_timestamp_ns,
+            anchor_epoch_ns(2_000_000_000, 0, fit.pc_ns(2_703)),
+        )
 
     async def test_slow_preview_drops_old_batch_without_dropping_recording(self):
         class Sessions:

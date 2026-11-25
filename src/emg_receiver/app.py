@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from emg_receiver.config import validate_settings
 from emg_receiver.body_labels import DEFAULT_LABEL_MODE, LABEL_MODES
+from emg_receiver.erp_figures import ErpFigureWorker
 from emg_receiver.preprocessing_view import LabelChangedError, PreprocessingViewService
 from emg_receiver.review import ReviewService
 from emg_receiver.review_models import ReviewModelService
@@ -49,6 +50,7 @@ class RuntimeServices:
     auto_plugins: tuple[str, ...] = ("camera",)
     plugin_retry_delay: float = 2.0
     model_artifacts_root: Path | None = None
+    erp_figures: Any = None
 
     def snapshot(self) -> dict[str, Any]:
         active = self.sessions.active
@@ -209,6 +211,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         Path(__file__).resolve().parents[2] / "demo_model" / "artifacts"
     )
     review_models = ReviewModelService(services.bus, review, artifacts_root)
+    erp_figures = services.erp_figures or ErpFigureWorker(services.sessions.sessions_root)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -228,6 +231,8 @@ def create_app(services: RuntimeServices) -> FastAPI:
             yield
         finally:
             await review_models.shutdown()
+            if not await asyncio.to_thread(erp_figures.wait, 30):
+                LOGGER.warning("RMS ERP figures still drawing at shutdown")
             for task in plugin_tasks:
                 task.cancel()
             if plugin_tasks:
@@ -250,6 +255,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
     app = FastAPI(title="EMG Receiver", version="1.0", lifespan=lifespan)
     app.state.review_models = review_models
     app.state.review_service = review
+    app.state.erp_figures = erp_figures
     app.add_middleware(LoopbackGuardMiddleware)
     app.mount("/static", RevalidatingStaticFiles(directory=static_directory), name="static")
 
@@ -290,14 +296,15 @@ def create_app(services: RuntimeServices) -> FastAPI:
     @app.get("/api/v1/preprocessing/sessions/{session_key}")
     async def preprocessing_session(
         session_key: str,
-        pipeline: Literal["raw", "display_bandpass", "model"] = "raw",
+        pipeline: Literal["raw", "display_bandpass", "model", "erp_bandpass"] = "raw",
         low_hz: float = 0.5,
         high_hz: float = 40.0,
+        event: Literal["rise", "sit"] = "rise",
     ):
         try:
             payload = await asyncio.to_thread(
                 preprocessing.load_session, session_key,
-                pipeline=pipeline, low_hz=low_hz, high_hz=high_hz,
+                pipeline=pipeline, low_hz=low_hz, high_hz=high_hz, event=event,
             )
             content = await asyncio.to_thread(json.dumps, payload, separators=(",", ":"), allow_nan=False)
             return Response(content=content, media_type="application/json")
@@ -307,9 +314,15 @@ def create_app(services: RuntimeServices) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
     @app.delete("/api/v1/preprocessing/sessions/{session_key}/labels/{event_index}")
-    async def delete_preprocessing_label(session_key: str, event_index: int, timestamp_ns: int):
+    async def delete_preprocessing_label(
+        session_key: str, event_index: int, timestamp_ns: int, event: Literal["rise", "sit"] = "rise",
+    ):
         try:
-            return await asyncio.to_thread(preprocessing.delete_label, session_key, event_index, timestamp_ns)
+            deleted = await asyncio.to_thread(
+                preprocessing.delete_label, session_key, event_index, timestamp_ns, event,
+            )
+            erp_figures.schedule(session_key)
+            return deleted
         except LabelChangedError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except KeyError as error:
@@ -544,6 +557,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
             raise HTTPException(status_code=500, detail=str(error)) from error
         finally:
             services.plugins.set_mutations_locked(False)
+        erp_figures.schedule(Path(context.directory).name)
         return {
             "id": context.session_id,
             "state": "interrupted"
@@ -557,6 +571,7 @@ def create_app(services: RuntimeServices) -> FastAPI:
         events = BrowserEventMux(
             services.bus,
             (*browser_event_streams(services.plugins), *review_models.event_streams()),
+            capacities={"plugin.result.baseline": None},
         )
         event_task: asyncio.Task | None = None
         client_task: asyncio.Task | None = None

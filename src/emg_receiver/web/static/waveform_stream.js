@@ -1,4 +1,4 @@
-const HEADER_BYTES = 32;
+const HEADER_BYTES = 40;
 const MAGIC = [0x45, 0x57, 0x56, 0x31];
 
 export class OneShotDiagnostic {
@@ -38,6 +38,7 @@ export function decodeWaveformFrame(buffer) {
   const reserved = view.getUint16(14, true);
   const firstSampleIndex = view.getBigUint64(16, true);
   const firstTimestampNs = view.getBigUint64(24, true);
+  const hostArrivalNs = view.getBigUint64(32, true);
   if (reserved !== 0 || samplesPerChannel === 0 || sampleRate === 0) {
     throw new Error('waveform frame has invalid header values');
   }
@@ -76,6 +77,7 @@ export function decodeWaveformFrame(buffer) {
     sampleRate,
     firstSampleIndex,
     firstTimestampNs,
+    hostArrivalNs,
     values,
   };
 }
@@ -197,7 +199,7 @@ export class WaveformStreamStore {
   }
 
   configure(configuration) {
-    if (configuration?.protocol !== 'EWV1' || configuration?.version !== 1) {
+    if (configuration?.protocol !== 'EWV1' || configuration?.version !== 2) {
       throw new Error('unsupported waveform protocol');
     }
     this.configuration = structuredClone(configuration);
@@ -221,6 +223,7 @@ export class WaveformStreamStore {
     this.exgTimestampRing = new TypedRing(exgCapacity, BigInt64Array, 0n);
     this.latestExgSampleIndex = null;
     this.latestExgTimestampNs = null;
+    this.latestExgHostArrivalNs = null;
     this.latestArrivalMs = null;
     this.latestExgArrivalMs = null;
     this._nextExgIndex = null;
@@ -231,6 +234,7 @@ export class WaveformStreamStore {
     this.exgTimestampRing.clear();
     this.latestExgSampleIndex = null;
     this.latestExgTimestampNs = null;
+    this.latestExgHostArrivalNs = null;
     this.latestArrivalMs = null;
     this.latestExgArrivalMs = null;
     this._nextExgIndex = null;
@@ -294,6 +298,7 @@ export class WaveformStreamStore {
     this.latestExgTimestampNs = decoded.firstTimestampNs
       + BigInt(decoded.samplesPerChannel - 1) * 1_000_000_000n
         / BigInt(decoded.sampleRate);
+    this.latestExgHostArrivalNs = decoded.hostArrivalNs;
     this.latestArrivalMs = arrivalMs;
     this.latestExgArrivalMs = arrivalMs;
     return true;

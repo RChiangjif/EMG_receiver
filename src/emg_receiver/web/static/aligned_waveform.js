@@ -1,6 +1,6 @@
 export const SIGNAL_COLORS = {
   CH1: '#52d4a2', CH2: '#65b5ff', CH3: '#ffc857', CH4: '#c497ff',
-  angle: '#f0f3f5', rise: '#ff5c5c',
+  angle: '#f0f3f5', knee: '#ff9f5a', rise: '#ff5c5c', transition: '#ff9b9b',
 };
 export const EXG_CHANNELS = ['CH1', 'CH2', 'CH3', 'CH4'];
 export const DEFAULT_EMG_RANGE = [-0.0004, 0.0004];
@@ -108,6 +108,7 @@ export function drawAlignedWaveform(canvas, window, {
   channels = EXG_CHANNELS,
   features = [],
   showAngle = true,
+  showKnee = false,
   pixelRatio = globalThis.devicePixelRatio || 1,
 } = {}) {
   const width = canvas.clientWidth;
@@ -142,7 +143,7 @@ export function drawAlignedWaveform(canvas, window, {
   context.fillStyle = '#8d98a3';
   context.textAlign = 'left';
   context.fillText('mV', left, 9);
-  if (showAngle) {
+  if (showAngle || showKnee) {
     context.fillText('°', right + 7, 9);
     for (const angle of [0, 90, 180]) context.fillText(String(angle), right + 7, angleY(angle));
   }
@@ -161,6 +162,16 @@ export function drawAlignedWaveform(canvas, window, {
     trace(context, window.time_s, window.features[name][channel], x, y);
   }
   context.setLineDash([]);
+  if (showAngle && finite(window.onset_hip_degrees)) {
+    context.strokeStyle = '#3a444e';
+    context.lineWidth = 1;
+    context.setLineDash([2, 4]);
+    context.beginPath();
+    context.moveTo(left, angleY(window.onset_hip_degrees));
+    context.lineTo(right, angleY(window.onset_hip_degrees));
+    context.stroke();
+    context.setLineDash([]);
+  }
   if (showAngle) {
     context.strokeStyle = SIGNAL_COLORS.angle;
     context.lineWidth = 1.8;
@@ -168,8 +179,30 @@ export function drawAlignedWaveform(canvas, window, {
     trace(context, window.hip_time_s, window.hip_angle, x, angleY);
     context.setLineDash([]);
   }
+  if (showKnee && window.knee_angle) {
+    context.strokeStyle = SIGNAL_COLORS.knee;
+    context.lineWidth = 1.8;
+    context.setLineDash([8, 3, 2, 3]);
+    trace(context, window.hip_time_s, window.knee_angle, x, angleY);
+    context.setLineDash([]);
+  }
+  if (finite(window.transition_s)) {
+    context.strokeStyle = SIGNAL_COLORS.transition;
+    context.lineWidth = 1.2;
+    context.setLineDash([4, 3]);
+    context.beginPath();
+    context.moveTo(x(window.transition_s), top);
+    context.lineTo(x(window.transition_s), bottom);
+    context.stroke();
+    context.setLineDash([]);
+  }
   context.strokeStyle = SIGNAL_COLORS.rise;
   context.lineWidth = 1.5;
   context.beginPath(); context.moveTo(x(0), top); context.lineTo(x(0), bottom); context.stroke();
   context.restore();
+  if (showAngle && finite(window.onset_hip_degrees)) {
+    context.fillStyle = '#8d98a3';
+    context.textAlign = 'left';
+    context.fillText(`${window.onset_hip_degrees}`, right + 7, angleY(window.onset_hip_degrees));
+  }
 }

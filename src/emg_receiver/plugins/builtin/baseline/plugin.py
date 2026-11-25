@@ -28,7 +28,7 @@ class BaselinePlugin:
 
     async def start(self, context: PluginContext) -> None:
         self._context = context
-        self._subscription = context.subscribe("waveform.exg", capacity=8)
+        self._subscription = context.subscribe("waveform.exg", capacity=None)
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:

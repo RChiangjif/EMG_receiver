@@ -4,7 +4,7 @@ import json
 import numpy as np
 
 from demo_model.preprocessing import preprocess_exg
-from emg_receiver.preprocessing_view import PreprocessingViewService, _rolling_features
+from emg_receiver.preprocessing_view import PreprocessingViewService, _rolling_features, zero_phase_bandpass
 from emg_receiver.review import ReviewService
 from emg_receiver.web.waveform_stream import LivePreviewFilter
 from tests.web.test_review_api import _client, _write_session
@@ -210,3 +210,111 @@ def test_duplicate_onsets_delete_only_the_selected_transition(tmp_path, monkeypa
     assert service.delete_label("duplicate", 1, EPOCH_NS)["remaining_count"] == 0
     manifest = json.loads((session / "session.json").read_text())
     assert manifest["deleted_labels"][1]["transition_ns"] == str(EPOCH_NS + 100_000_000)
+
+
+def _sit_observations():
+    from demo_model.labels import PoseObservation
+    ms = 1_000_000
+    return [
+        PoseObservation(EPOCH_NS + 1_000 * ms, "STANDING", 170, 170),
+        PoseObservation(EPOCH_NS + 1_500 * ms, "STANDING", 170, 155),
+        PoseObservation(EPOCH_NS + 2_000 * ms, "SITTING", 90, 110),
+        PoseObservation(EPOCH_NS + 4_000 * ms, "STANDING", 170, 170),
+        PoseObservation(EPOCH_NS + 5_000 * ms, "STANDING", 170, 168),
+        PoseObservation(EPOCH_NS + 5_400 * ms, "SITTING", 90, 120),
+    ]
+
+
+def test_sit_windows_align_on_hip_onset_and_report_the_sitting_transition(tmp_path, monkeypatch):
+    session = _write_session(tmp_path, "sit", "completed", EPOCH_NS)
+    offsets = np.arange(2_501) * 4_000_000
+    values = np.random.default_rng(3).normal(size=(4, len(offsets)))
+    write_samples(session, offsets, values)
+    write_rises(session, [3 * SECOND_NS])
+    monkeypatch.setattr("emg_receiver.preprocessing_view.read_pose_observations", lambda *_: _sit_observations())
+    with _client(tmp_path) as client:
+        catalog = client.get("/api/v1/preprocessing/sessions").json()
+        rise = client.get("/api/v1/preprocessing/sessions/sit").json()
+        sit = client.get("/api/v1/preprocessing/sessions/sit?event=sit&pipeline=erp_bandpass").json()
+        invalid = client.get("/api/v1/preprocessing/sessions/sit?event=jump")
+    assert (catalog[0]["rise_count"], catalog[0]["sit_count"]) == (1, 2)
+    assert rise["event"] == "rise" and rise["windows"][0]["transition_s"] is None
+    assert rise["onset_hip_degrees"] is None and rise["transition_label"] is None
+    assert (sit["event"], sit["event_label"], sit["onset_hip_degrees"]) == ("sit", "SIT", 160.0)
+    assert sit["transition_label"] == "SITTING"
+    assert catalog[0]["label_mode"] == "sit_to_stand"
+    assert sit["windows"][0]["knee_angle"] == [170, 170, 90, 170, 170, 90]
+    assert [window["timestamp_ns"] for window in sit["windows"]] == [
+        str(EPOCH_NS + 1_500_000_000), str(EPOCH_NS + 5_400_000_000),
+    ]
+    assert [window["transition_s"] for window in sit["windows"]] == [0.5, 0.0]
+    expected = zero_phase_bandpass(values, 4.0, 40.0)
+    first = sit["windows"][0]
+    visible = (offsets >= 500_000_000) & (offsets <= 5_500_000_000)
+    for index, channel in enumerate(CHANNELS):
+        np.testing.assert_allclose(first["channels"][channel], expected[index, visible])
+    assert invalid.status_code == 422
+
+
+def test_deleting_a_sit_label_is_persisted_without_touching_rises(tmp_path, monkeypatch):
+    session = _write_session(tmp_path, "sit", "completed", EPOCH_NS)
+    write_samples(session, np.arange(40) * 4_000_000, np.ones((4, 40)))
+    write_rises(session, [0])
+    rises = (session / "sit_to_stand.csv").read_bytes()
+    monkeypatch.setattr("emg_receiver.preprocessing_view.read_pose_observations", lambda *_: _sit_observations())
+    first = EPOCH_NS + 1_500_000_000
+    with _client(tmp_path) as client:
+        stale = client.delete(f"/api/v1/preprocessing/sessions/sit/labels/1?timestamp_ns={first + 1}&event=sit")
+        response = client.delete(f"/api/v1/preprocessing/sessions/sit/labels/1?timestamp_ns={first}&event=sit")
+        remaining = client.get("/api/v1/preprocessing/sessions/sit?event=sit").json()["windows"]
+        catalog = client.get("/api/v1/preprocessing/sessions").json()
+    assert stale.status_code == 409
+    assert response.status_code == 200
+    assert response.json() == {
+        "session_key": "sit", "event": "sit", "event_index": 1,
+        "timestamp_ns": str(first), "remaining_count": 1,
+    }
+    assert [(window["event_index"], window["timestamp_ns"]) for window in remaining] == [
+        (1, str(EPOCH_NS + 5_400_000_000)),
+    ]
+    assert (catalog[0]["rise_count"], catalog[0]["sit_count"]) == (1, 1)
+    manifest = json.loads((session / "session.json").read_text())
+    assert manifest["deleted_sit_labels"] == [{"timestamp_ns": str(first), "transition_ns": str(EPOCH_NS + 2_000_000_000)}]
+    assert "deleted_labels" not in manifest
+    assert (session / "sit_to_stand.csv").read_bytes() == rises
+
+
+def _stairs_observations():
+    from demo_model.labels import PoseObservation
+    ms = 1_000_000
+    return [
+        PoseObservation(EPOCH_NS + 1_000 * ms, "STANDING", 170, 172),
+        PoseObservation(EPOCH_NS + 1_500 * ms, "STANDING", 165, 163),
+        PoseObservation(EPOCH_NS + 1_700 * ms, "STANDING", 150, 158),
+        PoseObservation(EPOCH_NS + 1_900 * ms, "BEND_KNEE", 110, 140),
+        PoseObservation(EPOCH_NS + 4_000 * ms, "BEND_KNEE", 90, 135),
+        PoseObservation(EPOCH_NS + 4_300 * ms, "STANDING", 140, 160),
+    ]
+
+
+def test_stairs_sessions_expose_step_down_windows_on_the_hip_threshold(tmp_path, monkeypatch):
+    session = _write_session(tmp_path, "stairs", "completed", EPOCH_NS)
+    manifest = json.loads((session / "session.json").read_text())
+    manifest["settings"]["plugin_settings"] = {"mediapipe_body_state": {"label_mode": "bend_knee_to_stand"}}
+    (session / "session.json").write_text(json.dumps(manifest))
+    write_samples(session, np.arange(2_501) * 4_000_000, np.zeros((4, 2_501)))
+    write_rises(session, [4 * SECOND_NS])
+    monkeypatch.setattr("emg_receiver.preprocessing_view.read_pose_observations", lambda *_: _stairs_observations())
+    with _client(tmp_path) as client:
+        catalog = client.get("/api/v1/preprocessing/sessions").json()
+        up = client.get("/api/v1/preprocessing/sessions/stairs").json()
+        down = client.get("/api/v1/preprocessing/sessions/stairs?event=sit").json()
+    assert (catalog[0]["label_mode"], catalog[0]["rise_count"], catalog[0]["sit_count"]) == (
+        "bend_knee_to_stand", 1, 1,
+    )
+    assert (up["event_label"], up["transition_label"]) == ("BEND KNEE → STANDING", None)
+    assert (down["event_label"], down["onset_hip_degrees"], down["transition_label"]) == (
+        "STANDING → BEND KNEE", 165.0, "BEND KNEE",
+    )
+    assert [window["timestamp_ns"] for window in down["windows"]] == [str(EPOCH_NS + 1_500_000_000)]
+    assert down["windows"][0]["transition_s"] == 0.4

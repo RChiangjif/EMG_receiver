@@ -135,3 +135,68 @@ class CameraLabelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sit_onset_is_first_hip_angle_below_160_within_1_5_seconds_before_sitting():
+    from demo_model.labels import stand_to_sit_events
+
+    ms = 1_000_000
+    values = [
+        PoseObservation(0, "STANDING", 170, 150),           # below 160 but > 1.5 s before
+        PoseObservation(400 * ms, "STANDING", 170, 168),
+        PoseObservation(600 * ms, "STANDING", 170, 158),    # first < 160 inside the lookback
+        PoseObservation(800 * ms, "STANDING", 170, 165),
+        PoseObservation(1_200 * ms, "STANDING", 170, 140),
+        PoseObservation(2_000 * ms, "SITTING", 90, 100),    # transition
+        PoseObservation(2_200 * ms, "SITTING", 90, 95),
+    ]
+    assert stand_to_sit_events(values) == [(600 * ms, 2_000 * ms)]
+
+
+def test_sit_onset_bridges_short_pose_dropouts_and_falls_back_to_the_transition():
+    from demo_model.labels import stand_to_sit_events
+
+    ms = 1_000_000
+    bridged = [
+        PoseObservation(0, "STANDING", 170, 165),
+        PoseObservation(500 * ms, "UNKNOWN", None, None),
+        PoseObservation(900 * ms, "SITTING", 90, 120),
+    ]
+    assert stand_to_sit_events(bridged) == [(900 * ms, 900 * ms)]
+    upright = [
+        PoseObservation(0, "STANDING", 170, 170),
+        PoseObservation(300 * ms, "SITTING", 130, 165),
+    ]
+    assert stand_to_sit_events(upright) == [(300 * ms, 300 * ms)]
+    too_long = [
+        PoseObservation(0, "STANDING", 170, 150),
+        PoseObservation(800 * ms, "UNKNOWN", None, None),
+        PoseObservation(1_600 * ms, "SITTING", 90, 120),
+    ]
+    assert stand_to_sit_events(too_long) == []
+    rises_only = [PoseObservation(0, "SITTING", 90, 100), PoseObservation(ms, "STANDING", 170, 170)]
+    assert stand_to_sit_events(rises_only) == []
+
+
+def test_stairs_step_down_onset_is_first_hip_angle_below_165_within_0_7_seconds_before_bend_knee():
+    from demo_model.labels import stand_to_sit_events
+    from emg_receiver.body_labels import BEND_KNEE_TO_STAND
+
+    ms = 1_000_000
+    values = [
+        PoseObservation(0, "BEND_KNEE", 90, 130),
+        PoseObservation(1_000 * ms, "STANDING", 170, 150),  # below 165 but > 0.7 s before
+        PoseObservation(1_400 * ms, "STANDING", 170, 168),
+        PoseObservation(1_600 * ms, "STANDING", 170, 163),  # first < 165 inside the lookback
+        PoseObservation(1_900 * ms, "STANDING", 160, 158),
+        PoseObservation(2_000 * ms, "BEND_KNEE", 110, 140),  # step-down label
+        PoseObservation(3_000 * ms, "STANDING", 170, 170),
+        PoseObservation(3_300 * ms, "BEND_KNEE", 120, 166),  # never < 165: the label itself
+    ]
+    assert stand_to_sit_events(values, BEND_KNEE_TO_STAND) == [
+        (1_600 * ms, 2_000 * ms), (3_300 * ms, 3_300 * ms),
+    ]
+    # The sit rule ignores BEND_KNEE, and the stairs rule ignores SITTING.
+    assert stand_to_sit_events(values) == []
+    sitting = [PoseObservation(0, "STANDING", 170, 150), PoseObservation(100 * ms, "SITTING", 90, 120)]
+    assert stand_to_sit_events(sitting, BEND_KNEE_TO_STAND) == []

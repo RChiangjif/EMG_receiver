@@ -65,6 +65,9 @@ class IndexedExgBatch:
     first_sample_index: int
     batch: ExgBatch
     first_timestamp_ns: int = 0
+    # Host epoch time at which this batch arrived, on the same clock as
+    # first_timestamp_ns, so the browser can place it by its own delay.
+    host_arrival_ns: int = 0
 
 
 @dataclass(frozen=True)

@@ -99,7 +99,7 @@ class PluginContext:
         self,
         stream: str,
         *,
-        capacity: int = 1,
+        capacity: int | None = 1,
         loss_policy: LossPolicy = LossPolicy.DROP_OLDEST,
     ) -> Subscription:
         return self.bus.subscribe(stream, capacity, loss_policy)

@@ -330,6 +330,16 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(self.plugins.locked)
         self.assertEqual(self.services.waveform.markers, ["start", "stop"])
 
+    def test_stopping_a_recording_redraws_its_rms_erp(self):
+        scheduled = []
+        self.services.erp_figures = SimpleNamespace(schedule=scheduled.append, wait=lambda _timeout=None: True)
+        with TestClient(create_app(self.services)) as client:
+            started = client.post("/api/v1/sessions", json={})
+            self.assertEqual(scheduled, [])
+            stopped = client.post(f"/api/v1/sessions/{started.json()['id']}/stop", json={})
+        self.assertEqual(stopped.status_code, 200)
+        self.assertEqual(scheduled, ["20261004_120000_1"])
+
     def test_recording_markers_publish_lightweight_waveform_status(self):
         subscription = self.bus.subscribe("waveform.status", capacity=1)
 
@@ -443,6 +453,39 @@ class ApiTests(unittest.TestCase):
 
             self.close_websocket(websocket, "receiver.status")
 
+    def test_live_baseline_websocket_preserves_every_prediction_in_a_burst(self):
+        root = Path(__file__).resolve().parents[2] / "src/emg_receiver/plugins/builtin"
+        self.services.plugins = PluginManager(root, self.bus)
+        self.services.plugins.discover()
+        predictions = [
+            {
+                "timestamp_ns": 1_000_000_000 + index * 4_000_000,
+                "sensor_tick": index,
+                "state": "STANDING" if index % 2 else "SITTING",
+                "ch2_rms_mv": index / 100,
+                "ch3_rms_mv": index / 50,
+            }
+            for index in range(13)
+        ]
+        with self.client.websocket_connect(
+            "/api/v1/events",
+            headers={"origin": "http://testserver"},
+        ) as websocket:
+            websocket.receive_json()
+
+            async def publish_burst():
+                for prediction in predictions:
+                    self.bus.publish("plugin.result.baseline", prediction)
+
+            websocket.portal.call(publish_burst)
+            received = []
+            try:
+                while not received or received[-1]["sensor_tick"] != 12:
+                    received.append(websocket.receive_json()["payload"])
+                self.assertEqual(received, predictions)
+            finally:
+                self.close_websocket(websocket, "plugin.result.baseline")
+
     def test_waveform_websocket_sends_hello_then_incremental_binary_frames(self):
         exg_batch = ExgBatch(
             sensor_ticks=np.array([1, 2], dtype=np.uint64),
@@ -477,7 +520,7 @@ class ApiTests(unittest.TestCase):
             exg_frame = websocket.receive_bytes()
             self.assertEqual(
                 HEADER.unpack_from(exg_frame),
-                (b"EWV1", 1, 1, 2, 0, 250, 0, 100, 1_800_000_000_000_000_000),
+                (b"EWV1", 1, 1, 2, 0, 250, 0, 100, 1_800_000_000_000_000_000, 0),
             )
 
             self.bus.publish(
@@ -491,7 +534,7 @@ class ApiTests(unittest.TestCase):
             next_exg_frame = websocket.receive_bytes()
             self.assertEqual(
                 HEADER.unpack_from(next_exg_frame),
-                (b"EWV1", 1, 1, 2, 1, 250, 0, 102, 1_800_000_000_020_000_000),
+                (b"EWV1", 1, 1, 2, 1, 250, 0, 102, 1_800_000_000_020_000_000, 0),
             )
             self.close_websocket(websocket, "waveform.exg")
 

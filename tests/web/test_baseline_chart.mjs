@@ -72,8 +72,8 @@ test('baseline frontend plots and displays both RMS values from the same predict
     assert.deepEqual(context.paths.filter((path) => path.dash.length).map((path) => ({
       color: path.color, y: Math.round(path.points[0].y),
     })), [
-      { color: '#65a7ff', y: 99 },
-      { color: '#ffc857', y: 39 },
+      { color: '#65a7ff', y: 127 },
+      { color: '#ffc857', y: 86 },
     ]);
   } finally {
     visualization.destroy();
@@ -98,10 +98,10 @@ test('Review plots recorded mV values and follows the playhead without changing 
       x: Math.round(x), y: Math.round(y),
     }));
     assert.deepEqual(pixels('#65a7ff'), [
-      { x: 48, y: 182 }, { x: 298, y: 170 }, { x: 548, y: 170 },
+      { x: 48, y: 147 }, { x: 298, y: 65 }, { x: 548, y: 65 },
     ]);
     assert.deepEqual(pixels('#ffc857'), [
-      { x: 48, y: 170 }, { x: 298, y: 170 }, { x: 548, y: 182 },
+      { x: 48, y: 65 }, { x: 298, y: 65 }, { x: 548, y: 147 },
     ]);
     assert.equal(callbacks.size, 0);
     chart.setReviewPlayhead(7_500_000_000);

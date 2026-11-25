@@ -348,6 +348,7 @@ class SessionManager:
                 "nominal_ns_per_tick": clock_fit.nominal_ns_per_tick,
                 "skew_ppm": clock_fit.skew_ppm,
                 "source": clock_fit.source,
+                "arrival_offset_ns": clock_fit.arrival_offset_ns,
             },
             "observations": [asdict(observation) for observation in observations],
         }

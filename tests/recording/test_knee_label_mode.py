@@ -52,13 +52,14 @@ def test_knee_mode_uses_the_more_bent_leg_and_strict_threshold(left, right, stat
     assert bent_knee_state(left, right) == (state, angle)
 
 
-def test_knee_onset_uses_inclusive_700_ms_hip_minimum_and_earliest_tie():
+def test_knee_onset_uses_inclusive_700_ms_knee_minimum_and_earliest_tie():
+    # Hip angles point elsewhere: the stairs step-up onset follows the knee only.
     values = [
-        PoseObservation(EPOCH_NS + offset, state, None, hip)
-        for offset, state, hip in (
-            (0, BEND_KNEE, 1), (299_999_999, BEND_KNEE, 2),
-            (300_000_000, BEND_KNEE, 60), (500_000_000, BEND_KNEE, 60),
-            (1_000_000_000, STANDING, 100), (1_100_000_000, STANDING, 90),
+        PoseObservation(EPOCH_NS + offset, state, knee, hip)
+        for offset, state, knee, hip in (
+            (0, BEND_KNEE, 1, 100), (299_999_999, BEND_KNEE, 2, 100),
+            (300_000_000, BEND_KNEE, 60, 170), (500_000_000, BEND_KNEE, 60, 10),
+            (1_000_000_000, STANDING, 140, 5), (1_100_000_000, STANDING, 150, 1),
         )
     ]
     expected_onset = EPOCH_NS + 300_000_000
@@ -72,15 +73,15 @@ def test_knee_onset_uses_inclusive_700_ms_hip_minimum_and_earliest_tie():
     }]}).rise_timestamps_ns == ()
 
 
-def test_knee_onset_accepts_transition_minimum_and_ignores_missing_hip_angles():
+def test_knee_onset_accepts_transition_minimum_and_ignores_missing_knee_angles():
     detector = BendKneeToStandingDetector()
-    assert detector.observe(0, BEND_KNEE, 100) is None
-    assert detector.observe(100_000_000, STANDING, 60) == 100_000_000
-    assert detector.observe(200_000_000, BEND_KNEE, 40) is None
-    assert detector.observe(300_000_000, UNKNOWN, None) is None
-    assert detector.observe(400_000_000, STANDING, 80) is None
-    assert detector.observe(1_500_000_000, BEND_KNEE, None) is None
-    assert detector.observe(1_600_000_000, STANDING, None) is None
+    assert detector.observe(0, BEND_KNEE, 1, 100) is None
+    assert detector.observe(100_000_000, STANDING, 170, 60) == 100_000_000
+    assert detector.observe(200_000_000, BEND_KNEE, 170, 40) is None
+    assert detector.observe(300_000_000, UNKNOWN, None, None) is None
+    assert detector.observe(400_000_000, STANDING, 170, 80) is None
+    assert detector.observe(1_500_000_000, BEND_KNEE, 1, None) is None
+    assert detector.observe(1_600_000_000, STANDING, 1, None) is None
 
 
 def test_live_and_saved_pose_classification_match_and_original_mode_is_preserved():
@@ -106,7 +107,7 @@ def test_live_and_saved_pose_classification_match_and_original_mode_is_preserved
 
 
 @pytest.mark.asyncio
-async def test_recording_review_and_preprocessing_share_knee_hip_minimum_onsets(tmp_path):
+async def test_recording_review_and_preprocessing_share_knee_minimum_onsets(tmp_path):
     directory = _write_session(tmp_path, "stairs", "completed", EPOCH_NS)
     manifest = json.loads((directory / "session.json").read_text())
     manifest["settings"]["plugin_settings"] = {"mediapipe_body_state": {"label_mode": BEND_KNEE_TO_STAND}}
@@ -118,7 +119,7 @@ async def test_recording_review_and_preprocessing_share_knee_hip_minimum_onsets(
         await plugin.on_session_start(session)
         for frame_id, (offset, angle, hip) in enumerate((
             (-50_000_000, 180, 1), (0, 100, 120), (50_000_000, 131, 150), (100_000_000, 180, 180),
-            (150_000_000, 100, 90), (200_000_000, 131, 160), (250_000_000, 100, 100),
+            (150_000_000, 90, 160), (200_000_000, 131, 90), (250_000_000, 100, 100),
             (300_000_000, None, 0), (350_000_000, 180, 180),
         )):
             result = pose_result(angle, 170, hip) if angle is not None else SimpleNamespace(pose_landmarks=[])

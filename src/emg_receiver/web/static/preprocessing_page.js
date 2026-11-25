@@ -8,7 +8,37 @@ const PIPELINE_DETAILS = {
   raw: '原始 CH1–CH4，保留各通道直流位準，未套用 preprocessing。',
   display_bandpass: '顯示用 4 階 causal bandpass；此處的參數只用於本頁比較。',
   model: '既有模型流程：5 秒 trailing median 去基線 → 5–70 Hz causal bandpass。最初 5 秒尚未產生的輸出留白。',
+  erp_bandpass: '4 階 Butterworth 4–40 Hz，整段錄製前後各濾一次（zero-phase，無相位延遲）；與 ERP 圖使用相同濾波。',
 };
+const STAIRS = 'bend_knee_to_stand';
+const EVENTS = {
+  rise: {
+    label: 'RISE', name: '起立', stairsName: '上樓',
+    detail: '起立：錄製時寫入的 sit_to_stand.csv 為 t = 0（坐 → 站前 700 ms 內髖角最低的影格）。'
+      + '上樓（BEND KNEE → STANDING）：站直前 700 ms 內膝角最小的影格。',
+  },
+  sit: {
+    label: 'SIT', name: '坐下', stairsName: '下樓',
+    detail: '坐下：站 → 坐（第一個 SITTING 影格）往前 1.5 秒內，髖角第一次 < 160° 的影格為 t = 0。'
+      + '下樓：STANDING → BEND KNEE 往前 0.7 秒內，髖角第一次 < 165° 的影格。淡紅虛線為狀態改變的時間。',
+  },
+};
+const PARALLEL = 'both';
+const PARALLEL_INFO = {
+  label: 'RISE ∥ SIT', name: '事件',
+  detail: `左欄 RISE／上樓、右欄 SIT／下樓，依序並排並一起捲動。${EVENTS.rise.detail}${EVENTS.sit.detail}`,
+};
+
+function eventName(event, labelMode) {
+  const info = EVENTS[event] ?? EVENTS.rise;
+  return labelMode === STAIRS ? info.stairsName : info.name;
+}
+
+export function sessionCountText(counts) {
+  return counts.labelMode === STAIRS
+    ? `${counts.riseCount ?? 0} UP · ${counts.sitCount ?? 0} DOWN`
+    : `${counts.riseCount ?? 0} RISES · ${counts.sitCount ?? 0} SITS`;
+}
 
 export class PreprocessingPage {
   constructor({ root, api, getDisplayFilter, onReview, onSessionDeleted = () => {}, onSessionRenamed = () => {}, preferences }) {
@@ -25,6 +55,11 @@ export class PreprocessingPage {
       root: root.querySelector('#preprocessing-preview'), api, cameraVisible: saved.camera_visible ?? false,
     });
     this.form = root.querySelector('#preprocessing-form');
+    this.event = root.querySelector('#preprocessing-event');
+    this.eventDetail = root.querySelector('#preprocessing-event-detail');
+    this.heading = root.querySelector('#preprocessing-heading');
+    this.legendOnset = root.querySelector('#preprocessing-legend-onset');
+    this.legendTransition = root.querySelector('#preprocessing-legend-transition');
     this.pipeline = root.querySelector('#preprocessing-pipeline');
     this.detail = root.querySelector('#preprocessing-detail');
     this.bandpass = root.querySelector('#preprocessing-bandpass');
@@ -50,6 +85,7 @@ export class PreprocessingPage {
     this.loaded = false;
     this.requestVersion = 0;
     this.initialized = Boolean(saved.pipeline);
+    this.event.value = saved.event ?? this.event.value;
     this.pipeline.value = saved.pipeline ?? this.pipeline.value;
     this.low.value = saved.low_hz ?? this.low.value;
     this.high.value = saved.high_hz ?? this.high.value;
@@ -75,6 +111,10 @@ export class PreprocessingPage {
       event.preventDefault();
       void this.apply();
     });
+    this.event.addEventListener('change', () => {
+      this.renderEvent();
+      void this.apply();
+    });
     this.pipeline.addEventListener('change', () => {
       this.renderPipeline();
       void this.apply();
@@ -95,8 +135,54 @@ export class PreprocessingPage {
     root.querySelector('#preprocessing-select-none').addEventListener('click', () => this.selectAll(false));
     root.addEventListener('change', () => this.savePreferences());
     root.addEventListener('click', () => this.savePreferences());
+    this.renderEvent();
     this.renderPipeline();
     this.updatePlotOptions();
+  }
+
+  get parallel() {
+    return this.event.value === PARALLEL;
+  }
+
+  get eventKeys() {
+    return this.parallel ? ['rise', 'sit'] : [EVENTS[this.event.value] ? this.event.value : 'rise'];
+  }
+
+  get eventInfo() {
+    return this.parallel ? PARALLEL_INFO : EVENTS[this.event.value] ?? EVENTS.rise;
+  }
+
+  renderEvent() {
+    const { label, detail } = this.eventInfo;
+    this.eventDetail.textContent = detail;
+    this.heading.textContent = `${label}-ALIGNED DATA`;
+    this.legendOnset.textContent = `${label} · t = 0`;
+    this.legendTransition.hidden = !this.eventKeys.includes('sit');
+  }
+
+  /** 0-based position of each window within its own event (one column when parallel). */
+  groupIndices() {
+    const counts = {};
+    return this.windows.map((window) => {
+      const key = window.event ?? 'rise';
+      counts[key] = (counts[key] ?? 0) + 1;
+      return counts[key] - 1;
+    });
+  }
+
+  countText() {
+    if (!this.parallel) return `${this.windows.length} ${this.eventInfo.label} WINDOWS`;
+    const count = (event) => this.windows.filter((window) => (window.event ?? 'rise') === event).length;
+    return `${count('rise')} RISE · ${count('sit')} SIT WINDOWS`;
+  }
+
+  columnTitle(event) {
+    const modes = new Set(this.windows.filter((window) => window.event === event).map((window) => window.label_mode));
+    const { label, name, stairsName } = EVENTS[event];
+    const names = modes.size === 1 && modes.has(STAIRS) ? stairsName
+      : modes.has(STAIRS) ? `${name}／${stairsName}` : name;
+    const count = this.windows.filter((window) => window.event === event).length;
+    return `${label} · ${names} · ${count} WINDOWS`;
   }
 
   renderFeatureControls() {
@@ -180,8 +266,11 @@ export class PreprocessingPage {
         control.checked = this.selectedSessions.has(session.session_key);
         const name = document.createElement('span');
         name.textContent = session.display_name ?? session.session_key;
+        row.dataset.labelMode = session.label_mode ?? '';
+        row.dataset.riseCount = String(session.rise_count ?? 0);
+        row.dataset.sitCount = String(session.sit_count ?? 0);
         const count = document.createElement('small');
-        count.textContent = `${session.rise_count} RISES`;
+        count.textContent = sessionCountText(row.dataset);
         label.append(control, name, count);
         const rename = document.createElement('button');
         rename.type = 'button';
@@ -244,8 +333,9 @@ export class PreprocessingPage {
       for (const window of this.windows) {
         if (window.session_key === oldKey) Object.assign(window, renamed);
       }
+      const indices = this.groupIndices();
       this.events.querySelectorAll('.aligned-event h3').forEach((heading, index) => {
-        heading.textContent = this.windowTitle(this.windows[index], index);
+        heading.textContent = this.windowTitle(this.windows[index], indices[index]);
       });
       this.savePreferences();
       if (processing) await this.apply();
@@ -261,24 +351,29 @@ export class PreprocessingPage {
 
   async deleteEpoch(window, button) {
     const label = `${window.display_name ?? window.session_key}\n${window.event_label ?? 'RISE'} ${window.event_index}\nt = ${window.timestamp_ns} ns`;
+    const event = window.event ?? 'rise';
     if (!globalThis.confirm(`刪除這筆 label？\n\n${label}\n\n確認後會保存刪除結果，重新開啟也會套用。`)) return;
     button.disabled = true;
     try {
       const removed = await this.api(
-        `/preprocessing/sessions/${encodeURIComponent(window.session_key)}/labels/${window.event_index}?timestamp_ns=${encodeURIComponent(window.timestamp_ns)}`,
+        `/preprocessing/sessions/${encodeURIComponent(window.session_key)}/labels/${window.event_index}?${new URLSearchParams({ timestamp_ns: window.timestamp_ns, event })}`,
         { method: 'DELETE' },
       );
-      const matches = (item) => item?.session_key === removed.session_key
+      const sameEvent = (item) => item?.session_key === removed.session_key && (item.event ?? 'rise') === event;
+      const matches = (item) => sameEvent(item)
         && item.event_index === removed.event_index && item.timestamp_ns === removed.timestamp_ns;
-      if (this.savedPreview?.session_key === removed.session_key && this.savedPreview.timestamp_ns === removed.timestamp_ns) {
+      if (this.savedPreview?.session_key === removed.session_key && this.savedPreview.timestamp_ns === removed.timestamp_ns
+        && (this.savedPreview.event ?? 'rise') === event) {
         this.savedPreview = null;
       }
       this.removeWindows(matches);
       for (const item of this.windows) {
-        if (item.session_key === removed.session_key && item.event_index > removed.event_index) item.event_index -= 1;
+        if (sameEvent(item) && item.event_index > removed.event_index) item.event_index -= 1;
       }
       for (const row of this.sources.children) {
-        if (row.dataset.sessionKey === removed.session_key) row.querySelector('small').textContent = `${removed.remaining_count} RISES`;
+        if (row.dataset.sessionKey !== removed.session_key) continue;
+        row.dataset[event === 'sit' ? 'sitCount' : 'riseCount'] = String(removed.remaining_count);
+        row.querySelector('small').textContent = sessionCountText(row.dataset);
       }
       if (this.preview.window) this.preview.renderTitle();
       this.refreshWindows();
@@ -337,10 +432,19 @@ export class PreprocessingPage {
   }
 
   refreshWindows() {
+    const indices = this.groupIndices();
     this.events.querySelectorAll('.aligned-event h3').forEach((heading, index) => {
-      heading.textContent = this.windowTitle(this.windows[index], index);
+      heading.textContent = this.windowTitle(this.windows[index], indices[index]);
     });
-    this.count.textContent = `${this.windows.length} RISE WINDOWS`;
+    if (this.parallel) {
+      this.events.querySelectorAll('.aligned-event').forEach((article, index) => {
+        article.style.gridRow = String(indices[index] + 2);
+      });
+      for (const [event, heading] of Object.entries(this.columnHeadings ?? {})) {
+        heading.textContent = this.columnTitle(event);
+      }
+    }
+    this.count.textContent = this.countText();
     if (!this.windows.length) this.renderWindows();
     else this.updatePlotOptions();
   }
@@ -354,6 +458,7 @@ export class PreprocessingPage {
     if (!this.initialized) return;
     this.preferences.save('preprocessing', {
       sessions: [...this.selectedSessions],
+      event: this.event.value,
       pipeline: this.pipeline.value,
       low_hz: Number(this.low.value), high_hz: Number(this.high.value),
       signals: this.plotControls.filter((control) => control.checked)
@@ -362,6 +467,7 @@ export class PreprocessingPage {
       camera_visible: this.preview.cameraVisible,
       preview: this.preview.window ? {
         session_key: this.preview.window.session_key, timestamp_ns: this.preview.window.timestamp_ns,
+        event: this.preview.window.event ?? 'rise',
         playhead_ns: this.preview.session ? this.preview.playheadNs : null,
       } : this.savedPreview,
     });
@@ -376,21 +482,26 @@ export class PreprocessingPage {
       query.set('low_hz', this.low.value);
       query.set('high_hz', this.high.value);
     }
+    const requests = this.eventKeys.flatMap((event) => selected.map((key) => [key, event]));
     this.form.setAttribute('aria-busy', 'true');
     this.status.classList.remove('warning');
     this.status.textContent = 'PROCESSING SESSIONS…';
     try {
-      const sessions = await Promise.all(selected.map((key) => this.api(
-        `/preprocessing/sessions/${encodeURIComponent(key)}?${query}`,
+      const sessions = await Promise.all(requests.map(([key, event]) => this.api(
+        `/preprocessing/sessions/${encodeURIComponent(key)}?${new URLSearchParams({ ...Object.fromEntries(query), event })}`,
       )));
       if (version !== this.requestVersion) return;
+      const { label } = this.eventInfo;
       this.windows = sessions.flatMap((session) => session.windows.map((window) => ({
-        ...window, session_key: session.session_key, display_name: session.display_name, event_label: session.event_label,
+        ...window, session_key: session.session_key, display_name: session.display_name,
+        event: session.event ?? 'rise', event_label: session.event_label,
+        event_name: eventName(session.event ?? 'rise', session.label_mode), label_mode: session.label_mode,
+        onset_hip_degrees: session.onset_hip_degrees ?? null, transition_label: session.transition_label ?? null,
         start_seconds: session.start_seconds, end_seconds: session.end_seconds,
       })));
       this.selectedSessions = new Set(selected);
       this.windowRange.textContent = sessions.length
-        ? `${sessions[0].start_seconds} → 0 → +${sessions[0].end_seconds} S` : 'RISE · t = 0';
+        ? `${label} · ${sessions[0].start_seconds} → 0 → +${sessions[0].end_seconds} S` : `${label} · t = 0`;
       this.featureDetail.textContent = sessions.length
         ? `最近 ${sessions[0].feature_window_seconds} 秒（${sessions[0].feature_window_samples} 個樣本）的滑動統計，依目前濾波結果更新；沿用所選通道顏色，單位 mV。`
         : '滑動統計依目前濾波結果更新；沿用所選通道顏色，單位 mV。';
@@ -398,14 +509,15 @@ export class PreprocessingPage {
       if (!this.preview.window && this.savedPreview) {
         const selectedWindow = this.windows.find((window) => (
           window.session_key === this.savedPreview.session_key && window.timestamp_ns === this.savedPreview.timestamp_ns
+          && window.event === (this.savedPreview.event ?? 'rise')
         ));
         if (selectedWindow) void this.preview.select(selectedWindow, {
           timestampNs: this.savedPreview.playhead_ns, autoplay: false,
         });
       }
       this.renderWindows();
-      const label = this.pipeline.selectedOptions[0].textContent;
-      this.status.textContent = `${label} · ${selected.length} SESSIONS · RAW DATA UNCHANGED`;
+      const pipelineLabel = this.pipeline.selectedOptions[0].textContent;
+      this.status.textContent = `${label} · ${pipelineLabel} · ${selected.length} SESSIONS · RAW DATA UNCHANGED`;
     } catch (error) {
       if (version !== this.requestVersion) return;
       this.status.textContent = error.message;
@@ -419,17 +531,28 @@ export class PreprocessingPage {
     this.observer.disconnect();
     this.visibleCanvases.clear();
     this.charts.clear();
-    this.count.textContent = `${this.windows.length} RISE WINDOWS`;
+    const { name: groupName } = this.eventInfo;
+    const parallel = this.parallel;
+    const indices = this.groupIndices();
+    this.count.textContent = this.countText();
+    this.events.classList.toggle('parallel', parallel);
     const cards = this.windows.map((window, index) => {
+      const eventLabel = window.event_label ?? EVENTS[window.event ?? 'rise'].label;
+      const name = window.event_name;
       const article = document.createElement('article');
       article.className = 'aligned-event';
+      if (parallel) {
+        article.dataset.column = window.event === 'sit' ? '2' : '1';
+        article.style.gridColumn = article.dataset.column;
+        article.style.gridRow = String(indices[index] + 2);
+      }
       const heading = document.createElement('h3');
-      heading.textContent = this.windowTitle(window, index);
+      heading.textContent = this.windowTitle(window, indices[index]);
       const reviewButton = document.createElement('button');
       reviewButton.type = 'button';
       reviewButton.className = 'aligned-event-review';
       reviewButton.textContent = '在 Review 查看';
-      reviewButton.setAttribute('aria-label', `在 Review 查看 ${window.session_key} 第 ${window.event_index} 次起立`);
+      reviewButton.setAttribute('aria-label', `在 Review 查看 ${window.session_key} 第 ${window.event_index} 次${name}`);
       reviewButton.addEventListener('click', () => this.onReview(window.session_key, window.timestamp_ns));
       const fastViewButton = document.createElement('button');
       fastViewButton.type = 'button';
@@ -448,7 +571,7 @@ export class PreprocessingPage {
       const zoomLabel = document.createElement('label');
       zoomLabel.className = 'aligned-event-zoom';
       const zoom = document.createElement('select');
-      zoom.setAttribute('aria-label', `第 ${window.event_index} 次起立 Y 軸放大`);
+      zoom.setAttribute('aria-label', `第 ${window.event_index} 次${name} Y 軸放大`);
       for (const factor of [1, 2, 4, 8]) {
         const option = document.createElement('option');
         option.value = String(factor);
@@ -475,17 +598,31 @@ export class PreprocessingPage {
         this.draw(canvas);
       });
       canvas.setAttribute('role', 'img');
-      canvas.setAttribute('aria-label', `${window.session_key} rise ${window.event_index}: CH1–CH4, ${Object.values(FEATURE_STYLES).map(({ label }) => label).join(', ')} and hip angle from t${window.start_seconds} to t+${window.end_seconds} seconds`);
+      canvas.setAttribute('aria-label', `${window.session_key} ${eventLabel.toLowerCase()} ${window.event_index}: CH1–CH4, ${Object.values(FEATURE_STYLES).map(({ label }) => label).join(', ')}, hip and knee angle from t${window.start_seconds} to t+${window.end_seconds} seconds`);
       const caption = document.createElement('p');
-      caption.textContent = `t = ${window.timestamp_ns} ns · ${window.time_s.length} EXG SAMPLES`;
+      caption.textContent = this.caption(window);
       article.append(header, canvas, caption);
       this.charts.set(canvas, window);
       return article;
     });
-    if (!cards.length) {
+    this.columnHeadings = {};
+    if (parallel) {
+      for (const [column, event] of ['rise', 'sit'].entries()) {
+        const heading = document.createElement('h2');
+        heading.className = 'aligned-column-heading';
+        heading.style.gridColumn = String(column + 1);
+        heading.style.gridRow = '1';
+        if (column) heading.dataset.column = '2';
+        heading.textContent = this.columnTitle(event);
+        this.columnHeadings[event] = heading;
+      }
+      cards.unshift(...Object.values(this.columnHeadings));
+    }
+    if (!this.windows.length) {
       const empty = document.createElement('p');
       empty.className = 'preprocessing-empty';
-      empty.textContent = '請勾選含起立事件的 session，波形會自動顯示。';
+      if (parallel) empty.style.gridColumn = '1 / -1';
+      empty.textContent = `請勾選含${groupName}的 session，波形會自動顯示。`;
       cards.push(empty);
     }
     this.events.replaceChildren(...cards);
@@ -499,6 +636,7 @@ export class PreprocessingPage {
       .map((control) => control.dataset.preprocessingSignal));
     this.channels = EXG_CHANNELS.filter((channel) => enabled.has(channel));
     this.showAngle = enabled.has('angle');
+    this.showKnee = enabled.has('knee');
     this.features = this.featureControls.filter((control) => control.checked)
       .map((control) => ({
         name: control.dataset.preprocessingFeature, channel: control.dataset.preprocessingChannel,
@@ -524,13 +662,19 @@ export class PreprocessingPage {
     );
     drawAlignedWaveform(canvas, window, {
       range,
-      channels: this.channels, features: this.features, showAngle: this.showAngle,
+      channels: this.channels, features: this.features, showAngle: this.showAngle, showKnee: this.showKnee,
     });
     const clipped = clippedSampleCount(window, this.channels, range, this.features);
     const caption = canvas.closest('.aligned-event').querySelector('p');
-    caption.textContent = `t = ${window.timestamp_ns} ns · ${window.time_s.length} EXG SAMPLES`
+    caption.textContent = this.caption(window)
       + (this.features.length ? ` · ${this.features.map(({ name, channel }) => `${FEATURE_STYLES[name].label} ${channel}`).join(' / ')} (mV)` : '')
       + (clipped ? ` · Y 軸外 ${clipped} 點` : '');
+  }
+
+  caption(window) {
+    return `t = ${window.timestamp_ns} ns · ${window.time_s.length} EXG SAMPLES`
+      + (Number.isFinite(window.transition_s)
+        ? ` · ${window.transition_label ?? 'SITTING'} @ +${window.transition_s.toFixed(2)} s` : '');
   }
 
   drawVisible() {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -13,23 +14,23 @@ from emg_receiver.core.models import ExgBatch, IndexedExgBatch
 from emg_receiver.plugins.base import PluginContext
 from emg_receiver.plugins.builtin.baseline.streaming import BaselineClassifier
 from emg_receiver.plugins.manager import PluginManager
+from emg_receiver.review import ReviewService
 from emg_receiver.runtime.event_bus import EventBus
 
 
 class BaselineClassifierTests(unittest.TestCase):
-    def test_requires_ch2_above_one_point_five_and_ch3_above_two_point_five_mv(self):
+    def test_requires_ch2_above_point_one_five_and_ch3_above_point_two_five_mv(self):
         for ch2_mv, ch3_mv, state in (
-            (3.0, 3.0, "STANDING"),
-            (2.0, 3.0, "STANDING"),
-            (1.501, 2.501, "STANDING"),
-            (3.0, 1.0, "SITTING"),
-            (1.0, 3.0, "SITTING"),
-            (1.5, 3.0, "SITTING"),
-            (3.0, 2.5, "SITTING"),
-            (1.5, 2.5, "SITTING"),
-            (1.499, 3.0, "SITTING"),
-            (3.0, 2.499, "SITTING"),
-            (0.3, 0.3, "SITTING"),
+            (0.3, 0.3, "STANDING"),
+            (0.2, 0.3, "STANDING"),
+            (0.1501, 0.2501, "STANDING"),
+            (0.3, 0.1, "SITTING"),
+            (0.1, 0.3, "SITTING"),
+            (0.15, 0.3, "SITTING"),
+            (0.3, 0.25, "SITTING"),
+            (0.15, 0.25, "SITTING"),
+            (0.1499, 0.3, "SITTING"),
+            (0.3, 0.2499, "SITTING"),
             (0.2, 0.2, "SITTING"),
             (0.0, 0.0, "SITTING"),
         ):
@@ -75,6 +76,71 @@ class BaselinePluginTests(unittest.IsolatedAsyncioTestCase):
         root = Path(__file__).resolve().parents[2] / "src/emg_receiver/plugins/builtin"
         self.manager = PluginManager(root, self.bus)
         self.manager.discover()
+
+    async def test_live_bursts_match_review_across_counter_wrap_and_gap(self):
+        sample_indices = np.r_[0:260, 273:533]
+        time_s = sample_indices / 250
+        active = (sample_indices >= 100) & (sample_indices < 350)
+        signal = active * 0.0006 * np.sin(2 * np.pi * 20 * time_s)
+        channels = np.zeros((4, len(sample_indices)))
+        channels[1] = 0.020 + signal
+        channels[2] = -0.011 + signal * 0.8
+        counters = sample_indices % 250 + 1
+        start_ns = 1_000_000_000
+
+        with tempfile.TemporaryDirectory() as directory:
+            session = Path(directory) / "baseline"
+            (session / "exg").mkdir(parents=True)
+            (session / "camera").mkdir()
+            (session / "camera" / "video.mp4").write_bytes(b"video")
+            (session / "session.json").write_text(json.dumps({
+                "state": "completed", "started_epoch_ns": start_ns,
+            }), encoding="utf-8")
+            with (session / "exg" / "samples.csv").open("w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(("timestamp_ns", "sensor_tick", "counter", "CH1", "CH2", "CH3", "CH4"))
+                for index, sample_index in enumerate(sample_indices):
+                    writer.writerow((
+                        start_ns + int(sample_index) * 4_000_000,
+                        int(sample_index), int(counters[index]), *channels[:, index],
+                    ))
+            expected = ReviewService(directory).load_baseline("baseline")
+
+        self.assertEqual(len(expected), 472)
+        self.assertEqual({row["state"] for row in expected}, {"SITTING", "STANDING"})
+        results = self.bus.subscribe("plugin.result.baseline", capacity=None)
+        await self.manager.enable("baseline")
+        try:
+            for start in range(0, len(sample_indices), 13):
+                stop = start + 13
+                self.bus.publish("waveform.exg", IndexedExgBatch(
+                    start,
+                    ExgBatch(
+                        sensor_ticks=sample_indices[start:stop],
+                        counters=counters[start:stop],
+                        channels=channels[:, start:stop],
+                        received_perf_ns=0,
+                    ),
+                    first_timestamp_ns=start_ns + int(sample_indices[start]) * 4_000_000,
+                ))
+            await asyncio.sleep(0)
+            actual = []
+            while True:
+                try:
+                    actual.append(results.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            self.assertEqual(len(actual), len(expected))
+            for key in ("timestamp_ns", "sensor_tick", "state"):
+                self.assertEqual([row[key] for row in actual], [row[key] for row in expected])
+            np.testing.assert_allclose(
+                [[row["ch2_rms_mv"], row["ch3_rms_mv"]] for row in actual],
+                [[row["ch2_rms_mv"], row["ch3_rms_mv"]] for row in expected],
+                rtol=1e-12, atol=1e-12,
+            )
+        finally:
+            await self.manager.disable("baseline")
+            results.close()
 
     async def test_discovered_module_filters_records_and_stops(self):
         self.assertIn("baseline", {status.manifest.id for status in self.manager.statuses()})
